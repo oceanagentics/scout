@@ -6,11 +6,13 @@ import {ingestSource} from './ingestion.js';
 export async function intake(db,{trackerId=null,modelFor,sourceFetch=fetch,serviceKeys}){
   const tracker=(await db.query(`update scout.trackers set lease_id=$2,lease_until=clock_timestamp()+interval '140 seconds',
     last_checked_at=date_trunc('milliseconds',clock_timestamp()),
-    failure_count=case when $1::uuid is not null and failure_count>=3 then 1 else failure_count+1 end
+    failure_count=case when failure_count>=3 then 1 else failure_count+1 end
     where id=(select id from scout.trackers where url is not null
       and (retire_on is null or retire_on>(clock_timestamp() at time zone 'America/New_York')::date)
       and (lease_until is null or lease_until<=clock_timestamp())
-      and (case when $1::uuid is not null then id=$1 else enabled and failure_count<3
+      and (case when $1::uuid is not null then id=$1 else enabled
+        and (failure_count<3 or (last_checked_at at time zone 'America/New_York')::date
+          <(clock_timestamp() at time zone 'America/New_York')::date)
         and (exists(select 1 from scout.source_items si where si.tracker_id=scout.trackers.id and si.pending) or last_checked_at is null or last_successful_check is distinct from last_checked_at
           or date_trunc('day',last_successful_check at time zone 'America/New_York')+cadence
             <=date_trunc('day',clock_timestamp() at time zone 'America/New_York')) end)
@@ -32,7 +34,7 @@ export async function intake(db,{trackerId=null,modelFor,sourceFetch=fetch,servi
    const updated=await db.query(`update scout.trackers set last_error=$4,failure_count=$5,lease_id=null,lease_until=null
     where id=$1 and lease_id=$2 and url=$3 and lease_until>clock_timestamp() returning id`,
     [tracker.id,tracker.lease_id,tracker.url,/^[a-z_]{1,48}$/.test(result.reason)?result.reason:'reader_failed',result.processed?1:tracker.failure_count]);
-   result.state=!updated.rows.length?'stale':(!result.processed&&tracker.failure_count>=3?'needs_attention':'deferred');
+   result.state=!updated.rows.length?'stale':'deferred';
   }
   return {...result,tracker_id:tracker.id,source:metrics};
 }

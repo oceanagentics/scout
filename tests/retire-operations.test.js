@@ -131,5 +131,21 @@ test('one Slack job dispatches daily repair at 8 a.m. New York and pending deliv
   await db.query("select scout.loop_tick('next')");
   const collection=(await db.query('select * from net.requests')).rows;
   assert.equal(collection.length,1);assert.ok(collection[0].url.endsWith('scout-reader'));assert.equal(collection[0].timeout_milliseconds,145000);
+  for(const [lastAttempt,midnight] of [
+   ['2026-07-06T23:59:00Z','2026-07-07T04:00:00Z'],
+   ['2026-11-09T23:59:00Z','2026-11-10T05:00:00Z'],
+   ['2026-03-08T05:00:00Z','2026-03-09T04:00:00Z'],
+   ['2026-11-01T04:00:00Z','2026-11-02T05:00:00Z']
+  ]){
+   await db.query('update scout.trackers set failure_count=3,last_checked_at=$1',[lastAttempt]);
+   for(const at of [new Date(Date.parse(midnight)-60000).toISOString(),midnight]){
+    await db.exec('delete from net.requests');
+    await db.exec(scheduler.replaceAll('clock_timestamp()',`'${at}'::timestamptz`));
+    await db.query("select scout.loop_tick('next')");
+    const requests=(await db.query('select * from net.requests')).rows;
+    assert.equal(requests.length,at===midnight?1:0,at);
+    if(requests.length)assert.ok(requests[0].url.endsWith('scout-reader'));
+   }
+  }
  }finally{await db.close();}
 });

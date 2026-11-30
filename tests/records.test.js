@@ -24,7 +24,7 @@ test('source links reject unsafe URLs and tracker freshness uses persisted run s
   assert.equal(trackerState({enabled:false,url:null}).availability,'Unconfigured');
   assert.equal(trackerState({enabled:false,url:'https://example.org'}).availability,'Disabled');
   assert.equal(trackerState({enabled:true,url:'https://example.org'}).availability,'Not checked');
-  assert.equal(trackerState({enabled:true,url:'https://example.org',failure_count:3}).availability,'Needs attention');
+  assert.equal(trackerState({enabled:true,url:'https://example.org',failure_count:3}).availability,'Retry scheduled');
   assert.equal(trackerState({enabled:true,url:'https://example.org',last_error:'quota'}).availability,'Retry scheduled');
 });
 test('reader sends filters and stable cursor to bounded server queries and surfaces errors',async()=>{

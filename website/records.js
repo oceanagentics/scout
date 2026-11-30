@@ -21,7 +21,7 @@ export function eventLabel(record) {
 }
 
 export function trackerState(tracker) {
-  const availability = !tracker.url?'Unconfigured':!tracker.enabled?'Disabled':tracker.failure_count>=3?'Needs attention':
-    tracker.last_error?'Retry scheduled':tracker.last_checked_at?'Scheduled':'Not checked';
+  const availability = !tracker.url?'Unconfigured':!tracker.enabled?'Disabled':tracker.failure_count>=3||tracker.last_error?
+    'Retry scheduled':tracker.last_checked_at?'Scheduled':'Not checked';
   return {availability};
 }

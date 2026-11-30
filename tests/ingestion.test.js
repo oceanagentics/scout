@@ -148,9 +148,9 @@ test('Terra failures retain web and native progress, save no provisional finding
     if(failure==='native')return {...answer([create(finding)]),_diagnostics:{attempts:[{diagnostics:{retrieval:[{url:item.url,status:'NATIVE_INPUT_FAILED'}]}}]}};
     throw Object.assign(new Error('Private transport body'),{reason:failure});
    }});
-  for(const [index,reason] of ['runtime_bound','invalid_json','invalid_output','provider_context_limit','native','provider_unavailable'].entries()){
+  for(const reason of ['runtime_bound','invalid_json','invalid_output','provider_context_limit','native','provider_unavailable']){
    failure=reason;deadlines=[];const result=await run();
-   assert.equal(result.reason,'terra_failed');assert.equal(result.state,(index+1)%3===0?'needs_attention':'deferred');assert.equal(result.processed,0);
+   assert.equal(result.reason,'terra_failed');assert.equal(result.state,'deferred');assert.equal(result.processed,0);
    assert.equal(result.diagnostics.at(-1).cause,reason==='native'?'url_retrieval_failed':reason);
    assert.ok(!JSON.stringify(result).includes('Private transport body'));
    assert.equal(deadlines[0],deadlines[1]);assert.equal(deadlines[0],Date.now()+120000);
@@ -689,12 +689,21 @@ test('UN linked document index updates three existing findings with PDF message 
  t.diagnostic(JSON.stringify({mocked_model:true,first_sql_cost:firstCost,repeat_sql_cost:Object.fromEntries(Object.keys(firstCost).map(k=>[k,db.metrics[k]-firstCost[k]])),finding_writes_on_repeat:0}));
 });
 
-test('three unsuccessful attempts stop automatic retries, explicit retry recovers, and retirement prevents collection',async t=>{
+test('three unsuccessful attempts pause until the next New York day, explicit retry recovers, and retirement prevents collection',async t=>{
  const {raw,db,tracker}=await setup(t);let calls=0,broken=true;
  const options={sourceFetch:async()=>rss(),modelFor:model(async()=>{calls++;if(broken)throw Object.assign(new Error('provider_unavailable'),{reason:'provider_unavailable'});return answer([]);})};
- for(let i=1;i<=3;i++)assert.equal((await intake(db,options)).state,i===3?'needs_attention':'deferred');
+ for(let i=1;i<=3;i++)assert.equal((await intake(db,options)).state,'deferred');
  assert.equal(calls,3);assert.equal((await intake(db,options)).state,'idle');
+ const pending=(await raw.query('select * from scout.source_items where tracker_id=$1',[tracker.id])).rows;
+ await raw.query("update scout.trackers set last_checked_at=((clock_timestamp() at time zone 'America/New_York')::date-1)::timestamp at time zone 'America/New_York' where id=$1",[tracker.id]);
+ for(let i=1;i<=3;i++){
+  assert.equal((await intake(db,options)).state,'deferred');
+  assert.equal((await raw.query('select failure_count from scout.trackers where id=$1',[tracker.id])).rows[0].failure_count,i);
+ }
+ assert.equal(calls,6);assert.equal((await intake(db,options)).state,'idle');
+ assert.deepEqual((await raw.query('select * from scout.source_items where tracker_id=$1',[tracker.id])).rows,pending);
  broken=false;assert.equal((await intake(db,{...options,trackerId:tracker.id})).processed,1);
+ assert.equal((await raw.query('select failure_count from scout.trackers where id=$1',[tracker.id])).rows[0].failure_count,0);
  await raw.query("update scout.trackers set retire_on=(clock_timestamp() at time zone 'America/New_York')::date where id=$1",[tracker.id]);
  assert.equal((await intake(db,{...options,trackerId:tracker.id})).state,'idle');
 });
