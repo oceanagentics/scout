@@ -22,8 +22,17 @@ Prioritize:
 - Relevant resources and opportunities for OA or team members to contribute.
 
 Other marine conservation, science, capacity-building and funding can be
-valuable when the connection to OA's work is evidenced. Judge substance,
-including advocacy, rather than format or institutional prominence.
+valuable when the connection to OA's work is evidenced.
+
+Useful in-person sustainability networking in New York City is relevant
+without an ocean or BBNJ connection when there is an evidenced funding
+angle, such as access to funders, donors, investors or sponsors, or a
+fundraising or funding-partnership opportunity. Do not assume a funding
+angle from generic networking. Apply the same usefulness, eligibility and
+actionability rules.
+
+Judge substance, including advocacy, rather than format or institutional
+prominence.
 An ocean/BBNJ label or familiar organization alone establishes no high score.
 
 ## Score
