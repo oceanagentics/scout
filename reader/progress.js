@@ -21,6 +21,7 @@ export async function registerItems(db,tracker,discovery,deadline){
    [tracker.id,discovery.source.request_url,discovery.source.checked_at,discovery.source.fingerprint??null]);
  },{deadline});
 }
+// Warnings can accompany success; failed investigations must remain pending.
 export async function consumeItem(tx,tracker,row,resource,lastError=null){
  const result=await tx.query(`update scout.source_items set pending=false,consumed_version=observed_version,consumed_at=clock_timestamp(),
   request_url=coalesce($4,request_url),request_checked_at=coalesce($5::timestamptz,request_checked_at),
@@ -28,7 +29,6 @@ export async function consumeItem(tx,tracker,row,resource,lastError=null){
   where tracker_id=$1 and item_key=$2 and observed_version is not distinct from $3 and pending returning item_key`,
   [tracker.id,row.item_key,row.observed_version,resource?.request_url??null,resource?.checked_at??null,resource?.fingerprint??null,lastError]);
  if(!result.rows.length)throw fail('stale_record');
- await tx.query('update scout.trackers set failure_count=0,last_error=null where id=$1',[tracker.id]);
 }
 export async function completeSource(db,tracker,through,deadline){
  await db.transaction(async tx=>{

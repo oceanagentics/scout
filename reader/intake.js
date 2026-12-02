@@ -31,9 +31,9 @@ export async function intake(db,{trackerId=null,modelFor,sourceFetch=fetch,servi
   };
   const result=await ingestSource(db,tracker,{modelFor,readUrl:read,sourceFetch,search,through,deadline});
   if(result.state==='deferred'){
-   const updated=await db.query(`update scout.trackers set last_error=$4,failure_count=$5,lease_id=null,lease_until=null
+   const updated=await db.query(`update scout.trackers set last_error=$4,failure_count=greatest(failure_count,1),lease_id=null,lease_until=null
     where id=$1 and lease_id=$2 and url=$3 and lease_until>clock_timestamp() returning id`,
-    [tracker.id,tracker.lease_id,tracker.url,/^[a-z_]{1,48}$/.test(result.reason)?result.reason:'reader_failed',result.processed?1:tracker.failure_count]);
+    [tracker.id,tracker.lease_id,tracker.url,/^[a-z_]{1,48}$/.test(result.reason)?result.reason:'reader_failed']);
    result.state=!updated.rows.length?'stale':'deferred';
   }
   return {...result,tracker_id:tracker.id,source:metrics};

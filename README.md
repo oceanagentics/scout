@@ -12,6 +12,8 @@ Bluesky collection resumes after its last successfully committed checkpoint so c
 
 Web trackers have an explicit Page or Index setting. Tracker configuration is managed agentically; the website's Trackers table is read-only. Page investigates the configured page itself and can follow supporting links. Index uses RSS or webpage discovery to supply individual publication URLs to the same item ingestion service. Their publication dates are hints: an old date alone does not discard new or changed content. Compact pending-item state resumes interrupted lists. Index freshness is checked before discovery, and article freshness before investigation; unknown freshness still requires investigation. A parent checkpoint never establishes article freshness. Confirmed old findings still pass through the existing save-age filter. Finding URLs are saved separately from supporting and unclassified legacy URLs.
 
+Discovered web/RSS/search items are saved pending before investigation. Only a successful investigation and its required saves, or proven unchanged content from a previously successful investigation, complete an item. Failed attempts retain pending status, prior committed freshness and an item warning where the lease/database permit it; they do not count as successful processing or complete the source check. Later items can still complete within the invocation. Successful investigation using supplied material can complete with a detail-read warning. Existing tracker retry limits apply; no pending sweeper or new retry schedule is installed. Pending work continues to run before rediscovery.
+
 ## Files and responsibilities
 
 | Location | Purpose |

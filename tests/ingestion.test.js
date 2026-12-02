@@ -145,6 +145,7 @@ test('Terra failures retain web and native progress, save no provisional finding
     deadlines.push(options.deadline);await options.functions[0].run({queries:['HSA'],urls:[]});
     if(options.model==='gpt-6-luna')return answer([create(finding),create({...finding,description:'HSA: retained zero',score:0})]);
     assert.equal(options.model,'gpt-6.1-terra');
+    if(failure===null)return answer([create(finding)]);
     if(failure==='native')return {...answer([create(finding)]),_diagnostics:{attempts:[{diagnostics:{retrieval:[{url:item.url,status:'NATIVE_INPUT_FAILED'}]}}]}};
     throw Object.assign(new Error('Private transport body'),{reason:failure});
    }});
@@ -156,9 +157,12 @@ test('Terra failures retain web and native progress, save no provisional finding
    assert.equal(deadlines[0],deadlines[1]);assert.equal(deadlines[0],Date.now()+120000);
    assert.equal((await raw.query('select count(*)::int n from scout.records')).rows[0].n,0);
    assert.equal((await raw.query('select last_successful_check from scout.trackers')).rows[0].last_successful_check,null);
-   if(!native){const pending=(await raw.query('select * from scout.source_items')).rows[0];assert.equal(pending.pending,true);assert.equal(pending.request_fingerprint,null);assert.equal(pending.consumed_at,null);}
+   if(!native){const pending=(await raw.query('select * from scout.source_items')).rows[0];assert.equal(pending.pending,true);assert.equal(pending.last_error,'terra_failed');assert.equal(pending.request_fingerprint,null);assert.equal(pending.consumed_at,null);}
   }
   assert.equal((await intake(db,{modelFor:()=>assert.fail('Finite retries exhausted')})).state,'idle');
+  failure=null;const recovered=await run();assert.equal(recovered.processed,1);assert.equal(recovered.created,2);
+  assert.equal((await raw.query('select failure_count from scout.trackers')).rows[0].failure_count,0);
+  if(!native){const completed=(await raw.query('select * from scout.source_items')).rows[0];assert.equal(completed.pending,false);assert.equal(completed.last_error,null);}
  }
 });
 
@@ -398,50 +402,59 @@ test('collection can investigate past 100 seconds and commit after 120 before it
  assert.equal(saved.lease_until,null);assert.equal(new Date(saved.last_successful_check).getTime(),started);
 });
 
-test('attempted timeout commits a skip, unattempted items stay pending, and resume moves forward',async t=>{
- const {raw,db,tracker}=await setup(t);const seen=[];
+test('attempted timeout and unattempted items stay pending, and recovery preserves earlier commits',async t=>{
+ const {raw,db,tracker}=await setup(t);const seen=[];let broken=true;
  t.mock.timers.enable({apis:['Date'],now:Date.now()});
  const run=()=>intake(db,{trackerId:tracker.id,sourceFetch:async url=>url===feedURL?rss([['a',publication,'A'],['b',publication+'-b','B'],['c',publication+'-c','C']]):new Response('<main>Article</main>',{headers:{'content-type':'text/html'}}),modelFor:model(async({item,search})=>{
-  seen.push(item.url);if(item.url.endsWith('-b')){t.mock.timers.tick(120001);throw Object.assign(new Error('runtime_bound'),{reason:'runtime_bound'});}
+  seen.push(item.url);if(broken&&item.url.endsWith('-b')){t.mock.timers.tick(120001);throw Object.assign(new Error('runtime_bound'),{reason:'runtime_bound'});}
   await search({queries:['HSA'],urls:[]});return answer([create({...finding,description:item.url})]);
  })});
- const first=await run();assert.equal(first.processed,2);assert.equal(first.skipped,1);assert.equal(first.state,'deferred');
- assert.deepEqual((await raw.query('select pending,last_error from scout.source_items order by item_key')).rows,[{pending:false,last_error:null},{pending:false,last_error:'runtime_bound'},{pending:true,last_error:null}]);
+ const first=await run();assert.equal(first.processed,1);assert.equal(first.skipped,1);assert.equal(first.state,'deferred');
+ assert.deepEqual((await raw.query('select pending,last_error from scout.source_items order by item_key')).rows,[{pending:false,last_error:null},{pending:true,last_error:'runtime_bound'},{pending:true,last_error:null}]);
  assert.equal((await raw.query("select request_checked_at from scout.source_items where item_key='b'")).rows[0].request_checked_at,null);
- t.mock.timers.reset();seen.length=0;const second=await run();assert.equal(second.processed,1);assert.deepEqual(seen,[publication+'-c',publication+'-c']);
- assert.equal((await raw.query('select count(*)::int n from scout.records')).rows[0].n,2);
+ const earlier=(await raw.query('select * from scout.records')).rows[0];
+ t.mock.timers.reset();broken=false;seen.length=0;const second=await run();assert.equal(second.processed,2);assert.deepEqual(seen,[publication+'-b',publication+'-b',publication+'-c',publication+'-c']);
+ assert.equal((await raw.query('select count(*)::int n from scout.records')).rows[0].n,3);
+ assert.deepEqual((await raw.query('select * from scout.records where id=$1',[earlier.id])).rows[0],earlier);
  assert.ok((await raw.query('select * from scout.source_items')).rows.every(r=>!r.pending));
 });
 
-test('an unavailable pending link is reported and consumed without a model call, preserving its last successful read while the next item saves',async t=>{
+test('an unavailable final item stays pending without a model call or false source completion',async t=>{
  const {raw,db,tracker}=await setup(t),bad=publication+'-bad';const seen=[];
- await raw.query("insert into scout.source_items(tracker_id,item_key,url,request_url,request_checked_at,request_fingerprint) values($1,'a',$2,$2,now()-interval '1 day','prior'),($1,'b',$3,null,null,null)",[tracker.id,bad,publication]);
- const prior=(await raw.query("select * from scout.source_items where item_key='a'")).rows[0],before={...db.metrics};
- const result=await intake(db,{trackerId:tracker.id,sourceFetch:async url=>{if(url===bad)throw new Error('Unavailable');return new Response('<main>CHM webinar</main>',{headers:{'content-type':'text/html'}});},modelFor:model(async({item,search})=>{
+ await raw.query("insert into scout.source_items(tracker_id,item_key,url,request_url,request_checked_at,request_fingerprint) values($1,'b',$2,$2,now()-interval '1 day','prior'),($1,'a',$3,null,null,null)",[tracker.id,bad,publication]);
+ await raw.query('update scout.trackers set failure_count=1 where id=$1',[tracker.id]);
+ const prior=(await raw.query("select * from scout.source_items where item_key='b'")).rows[0],before={...db.metrics};
+ const options={sourceFetch:async url=>{if(url===bad)throw new Error('Unavailable');return new Response('<main>CHM webinar</main>',{headers:{'content-type':'text/html'}});},modelFor:model(async({item,search})=>{
   seen.push(item.url);await search({queries:['HSA'],urls:[]});return answer([create(finding)]);
- })});
- assert.equal(result.state,'saved');assert.equal(result.created,1);assert.equal(result.processed,2);assert.equal(result.skipped,1);assert.deepEqual(seen,[publication,publication]);
+ })};
+ const result=await intake(db,options);
+ assert.equal(result.state,'deferred');assert.equal(result.created,1);assert.equal(result.processed,1);assert.equal(result.skipped,1);assert.deepEqual(seen,[publication,publication]);
  assert.ok(result.diagnostics.some(d=>d.url===bad&&d.reason==='source_unavailable'));
- const skipped=(await raw.query("select * from scout.source_items where item_key='a'")).rows[0];
- assert.equal(skipped.pending,false);assert.equal(skipped.last_error,'source_unavailable');assert.ok(skipped.consumed_at);
+ const skipped=(await raw.query("select * from scout.source_items where item_key='b'")).rows[0];
+ assert.equal(skipped.pending,true);assert.equal(skipped.last_error,'source_unavailable');assert.equal(skipped.consumed_at,null);
  for(const key of ['request_url','request_checked_at','request_fingerprint'])assert.deepEqual(skipped[key],prior[key]);
- const parent=(await raw.query('select * from scout.trackers where id=$1',[tracker.id])).rows[0];assert.equal(parent.failure_count,0);assert.equal(parent.last_error,null);assert.deepEqual(parent.last_successful_check,parent.last_checked_at);
- t.diagnostic(JSON.stringify({mocked_model:true,unavailable_link_model_calls:0,unavailable_then_success_sql:Object.fromEntries(Object.keys(before).map(k=>[k,db.metrics[k]-before[k]])),warning_column_bytes:(await raw.query("select pg_column_size(last_error) n from scout.source_items where item_key='a'")).rows[0].n}));
+ const parent=(await raw.query('select * from scout.trackers where id=$1',[tracker.id])).rows[0];assert.equal(parent.failure_count,2);assert.equal(parent.last_error,'source_unavailable');assert.equal(parent.last_successful_check,null);assert.equal(parent.lease_id,null);
+ t.diagnostic(JSON.stringify({mocked_model:true,unavailable_link_model_calls:0,success_then_unavailable_sql:Object.fromEntries(Object.keys(before).map(k=>[k,db.metrics[k]-before[k]])),warning_column_bytes:(await raw.query("select pg_column_size(last_error) n from scout.source_items where item_key='b'")).rows[0].n}));
+ assert.equal((await intake(db,options)).state,'deferred');
+ assert.equal((await raw.query('select failure_count from scout.trackers')).rows[0].failure_count,3);
+ assert.equal((await intake(db,options)).state,'idle');assert.deepEqual(seen,[publication,publication]);
 });
 
-test('unreadable and incomplete items do not block later work, and successful rediscovery clears their warnings',async t=>{
+test('unreadable and incomplete items stay pending while later work saves, and retry clears their warnings',async t=>{
  const {raw,db,tracker}=await setup(t);let broken=false,version=0;const seen=[];
  const run=()=>intake(db,{trackerId:tracker.id,sourceFetch:async url=>url===feedURL?rss([['a',publication+'-a','A'+version],['b',publication+'-b','B'+version],['c',publication+'-c','C'+version]]):new Response('<main>Article '+version+'</main>',{headers:{'content-type':'text/html'}}),modelFor:model(async({item})=>{
   seen.push(item.url);if(broken&&!item.url.endsWith('-c'))throw Object.assign(new Error('item failure'),{reason:item.url.endsWith('-a')?'model_unreadable':'output_incomplete'});return answer([]);
  })});
  assert.equal((await run()).processed,3);
  const prior=(await raw.query('select request_checked_at,request_fingerprint from scout.source_items order by item_key')).rows;
- version++;broken=true;seen.length=0;const skipped=await run();assert.equal(skipped.state,'no_findings');assert.equal(skipped.processed,3);assert.equal(skipped.skipped,2);assert.equal(seen.length,3);
+ const completedThrough=(await raw.query('select last_successful_check from scout.trackers')).rows[0].last_successful_check;
+ version++;broken=true;seen.length=0;const skipped=await run();assert.equal(skipped.state,'deferred');assert.equal(skipped.processed,1);assert.equal(skipped.skipped,2);assert.equal(seen.length,3);
  const rows=(await raw.query('select * from scout.source_items order by item_key')).rows;
- assert.deepEqual(rows.map(r=>r.last_error),['model_unreadable','output_incomplete',null]);assert.ok(rows.every(r=>!r.pending));
+ assert.deepEqual(rows.map(r=>r.last_error),['model_unreadable','output_incomplete',null]);assert.deepEqual(rows.map(r=>r.pending),[true,true,false]);
+ assert.deepEqual((await raw.query('select last_successful_check from scout.trackers')).rows[0].last_successful_check,completedThrough);
  for(let i=0;i<2;i++){assert.deepEqual(rows[i].request_checked_at,prior[i].request_checked_at);assert.equal(rows[i].request_fingerprint,prior[i].request_fingerprint);}
- seen.length=0;assert.equal((await run()).processed,0);assert.equal(seen.length,0);
- version++;broken=false;assert.equal((await run()).processed,3);
+ seen.length=0;assert.equal((await run()).processed,0);assert.deepEqual(seen,[publication+'-a',publication+'-b']);
+ broken=false;assert.equal((await run()).processed,2);
  assert.ok((await raw.query('select * from scout.source_items')).rows.every(r=>!r.pending&&r.last_error===null&&r.request_fingerprint!==prior[0].request_fingerprint));
 });
 
@@ -469,6 +482,35 @@ test('ignored web items survive changed listings, pruning and tracker resets wit
  await raw.query('update scout.trackers set url=$2 where id=$1',[tracker.id,'https://example.org/new']);
  assert.deepEqual((await raw.query('select * from scout.source_items')).rows,[original]);
  t.diagnostic(JSON.stringify({mocked_http_and_models:true,changed_indexes:3,ignored_item_reads:0,ignored_item_investigations:0,cost:db.metrics}));
+});
+
+test('failed-item migration reopens evidenced failures while preserving warnings, findings and source checkpoints',async t=>{
+ const migration='20261201000000_scout_failed_items_pending.sql';
+ const {raw,tracker}=await setup(t,{before:migration});
+ await raw.query("update scout.trackers set last_successful_check='2026-11-30T12:00:00Z',discovery_checked_at='2026-11-30T12:00:00Z',discovery_request_url=url,discovery_fingerprint='index' where id=$1",[tracker.id]);
+ await raw.exec("insert into scout.records(description,type,score) values('HSA: preserved finding','announcement',85)");
+ const failures=['runtime_bound','model_unreadable','output_incomplete','invalid_output','invalid_json','output_truncated','url_retrieval_failed','retrieval_metadata_missing'];
+ for(const [key,error,ignored] of [...failures.map(reason=>[reason,reason,false]),['read-warning','source_unavailable',false],['invalid-read-warning','source_invalid',false],['success',null,false],['ignored','runtime_bound',true]]){
+  await raw.query(`insert into scout.source_items(tracker_id,item_key,url,observed_version,consumed_version,pending,consumed_at,
+   request_url,request_checked_at,request_fingerprint,last_error,ignored)
+   values($1,$2,$3,'v1','v1',false,'2026-11-30T12:00:00Z',$3,'2026-11-29T12:00:00Z','prior',$4,$5)`,[tracker.id,key,publication+'-'+key,error,ignored]);
+ }
+ const sourceBefore=(await raw.query('select * from scout.trackers')).rows;
+ const findingsBefore=(await raw.query('select * from scout.records')).rows;
+ const itemsBefore=(await raw.query('select * from scout.source_items order by item_key')).rows;
+ const sql=await readFile(new URL('../supabase/migrations/'+migration,import.meta.url),'utf8');
+ await raw.query("update scout.trackers set lease_id=gen_random_uuid(),lease_until=clock_timestamp()+interval '140 seconds' where id=$1",[tracker.id]);
+ await assert.rejects(raw.exec(sql),/Drain Scout reader leases/);await raw.exec('rollback');
+ await raw.query('update scout.trackers set lease_id=null,lease_until=null where id=$1',[tracker.id]);
+ await raw.exec(sql);
+ const after=(await raw.query('select * from scout.source_items order by item_key')).rows;
+ for(let i=0;i<after.length;i++){
+  const prior=itemsBefore[i];
+  assert.deepEqual(after[i],failures.includes(prior.item_key)?{...prior,pending:true,consumed_version:null,consumed_at:null}:prior);
+ }
+ assert.deepEqual((await raw.query('select * from scout.trackers')).rows,sourceBefore);
+ assert.deepEqual((await raw.query('select * from scout.records')).rows,findingsBefore);
+ await raw.exec(sql);assert.deepEqual((await raw.query('select * from scout.source_items order by item_key')).rows,after);
 });
 
 test('irrelevant and reasoned-skip items consume progress without finding writes; failed saves do not consume',async t=>{
@@ -824,7 +866,7 @@ test('web freshness gates discovery and article investigation separately, while 
   return new Response(index?`<main><a href="/articles/chm">CHM news ${indexReads}</a></main>`:`<main>Technical CHM webinar ${articleReads}</main>`,{headers:{'content-type':'text/html'}});
  },modelFor:(_item,options)=>async(_p,_input,schema)=>{
   if(schema.properties.items){discoveries++;return {items:[{url:publication,summary:'CHM news'}]};}
-  investigations++;if(broken)throw Object.assign(new Error('provider_unavailable'),{reason:'provider_unavailable'});
+  investigations++;if(broken)throw Object.assign(new Error('output_incomplete'),{reason:'output_incomplete'});
   return answer([]);
  }});
  assert.equal((await run()).processed,1);assert.deepEqual([discoveries,investigations,indexReads,articleReads],[1,1,1,1]);

@@ -10,6 +10,7 @@ export async function ingestSource(db,tracker,{modelFor,readUrl,sourceFetch,sear
  const result={created:0,changed:0,saved:0,ambiguous:0,processed:0,skipped:0,diagnostics:[]};
  const add=counts=>{for(const key of ['created','changed','saved','ambiguous'])result[key]+=counts[key];};
  try{
+ let incompleteReason=null;
  let pending=isBluesky(tracker.url)?[]:await pendingItems(db,tracker),discovery,available=new Map();
  if(!pending.length){
   discovery=await discoverSource(tracker,{through,readUrl,modelFor,search,deadline,fetch:sourceFetch,signal:AbortSignal.timeout(Math.max(1,deadline-Date.now()))});
@@ -79,13 +80,22 @@ export async function ingestSource(db,tracker,{modelFor,readUrl,sourceFetch,sear
     entries.push({item,investigation});
    }
   }catch(error){
+   const reason=/^[a-z_]{1,48}$/.test(error.reason)?error.reason:'reader_failed';
+   await db.transaction(async tx=>{
+    await verifyLease(tx,tracker);
+    const updated=await tx.query(`update scout.source_items set last_error=$4
+     where tracker_id=$1 and item_key=$2 and observed_version is not distinct from $3 and pending returning item_key`,
+     [tracker.id,row.item_key,row.observed_version,reason]);
+    if(!updated.rows.length)throw Object.assign(new Error('stale_record'),{reason:'stale_record'});
+   },{deadline:commitDeadline});
    if(!['source_unavailable','source_invalid','runtime_bound','model_unreadable','output_incomplete','invalid_output','invalid_json','output_truncated','url_retrieval_failed','retrieval_metadata_missing'].includes(error.reason))throw error;
-   lastError=error.reason;errorDiagnostics=error.diagnostics;content=null;
+   incompleteReason??=reason;result.skipped++;
+   result.diagnostics.push({...error.diagnostics,url:row.url,reason});
+   continue;
   }
   if(!investigation){
    await db.transaction(async tx=>{await verifyLease(tx,tracker);await consumeItem(tx,tracker,row,content,lastError);},{deadline:commitDeadline});
    result.processed++;
-   if(lastError){result.skipped++;result.diagnostics.push({...errorDiagnostics,url:row.url,reason:lastError});}
    continue;
   }
   result.diagnostics.push({...investigation.diagnostics,invalid_fields:investigation.invalid_fields});
@@ -99,6 +109,7 @@ export async function ingestSource(db,tracker,{modelFor,readUrl,sourceFetch,sear
   if(lastError)result.diagnostics.push({...errorDiagnostics,url:row.url,reason:lastError});
  }
  if(discovery?.excluded)throw Object.assign(new Error('invalid_output'),{reason:'invalid_output'});
+ if(incompleteReason)return {...result,state:'deferred',reason:incompleteReason};
  await completeSource(db,tracker,through,commitDeadline);
  return {...result,state:result.saved?'saved':'no_findings'};
  }catch(error){
