@@ -63,7 +63,7 @@ export async function ingestSource(db,tracker,{modelFor,readUrl,sourceFetch,sear
     content=item.content;lastError=error.reason;errorDiagnostics=error.diagnostics;
    }
    if(!content.unchanged){
-    item={...item,key:row.item_key,url:row.url,version:row.observed_version,source_kind:'web',content};
+    item={...item,key:row.item_key,url:row.url,source_kind:'web',content};
     investigation=await investigate(db,item,{modelFor,deadline,readUrl,oldestDate:tracker.oldest_date,through,evidence});
     if(investigation.decisions.some(d=>['create','update'].includes(d.action)&&d.fields.score>0)){
      result.diagnostics.push({...investigation.diagnostics,invalid_fields:investigation.invalid_fields});
@@ -84,8 +84,8 @@ export async function ingestSource(db,tracker,{modelFor,readUrl,sourceFetch,sear
    await db.transaction(async tx=>{
     await verifyLease(tx,tracker);
     const updated=await tx.query(`update scout.source_items set last_error=$4
-     where tracker_id=$1 and item_key=$2 and observed_version is not distinct from $3 and pending returning item_key`,
-     [tracker.id,row.item_key,row.observed_version,reason]);
+     where tracker_id=$1 and item_key=$2 and url=$3 and pending returning item_key`,
+     [tracker.id,row.item_key,row.url,reason]);
     if(!updated.rows.length)throw Object.assign(new Error('stale_record'),{reason:'stale_record'});
    },{deadline:commitDeadline});
    if(!['source_unavailable','source_invalid','runtime_bound','model_unreadable','output_incomplete','invalid_output','invalid_json','output_truncated','url_retrieval_failed','retrieval_metadata_missing'].includes(error.reason))throw error;

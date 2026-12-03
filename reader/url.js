@@ -128,7 +128,7 @@ export async function readUrl(value,{fetch:send=fetch,signal,cache=new Map(),met
       if(!scrape)throw fail('source_unavailable');
       diagnostics.stage='scrape';
       const page=await scrape(result.url.href,{signal});
-      return {url:result.url.href,request_url:null,checked_at:null,...page};
+      return {url:result.url.href,request_url:result.url.href,checked_at:null,...page};
     }
     if(type==='application/json'||type.endsWith('+json')){try{content=JSON.parse(body);}catch{throw fail('source_invalid');}}
     else if(html){
@@ -147,8 +147,6 @@ export async function readUrl(value,{fetch:send=fetch,signal,cache=new Map(),met
     }});});
   cache.set(url.href,pending);
   const source=await pending,prior=source.request_url===previousRequestURL?previousFingerprint:null;
-  // An extractor's cached body or API metadata cannot prove source freshness.
-  if(source.request_url===null)return {...source,fingerprint:null,unchanged:false};
   if(source.unchanged)return {...source,fingerprint:prior};
   return Object.hasOwn(source,'content')?{...source,...checkContentFreshness(source,prior)}:source;
 }

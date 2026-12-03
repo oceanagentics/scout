@@ -6,16 +6,16 @@ export async function pendingItems(db,tracker){
  return (await db.query('select * from scout.source_items where tracker_id=$1 and pending order by item_key',[tracker.id])).rows;
 }
 export async function registerItems(db,tracker,discovery,deadline){
+ // Page trackers and native-file singletons have already checked the item itself.
+ const sourceIsItem=tracker.collector==='web_page'||discovery.source.request_url!=null&&!Object.hasOwn(discovery.source,'content');
  await db.transaction(async tx=>{
   await verifyLease(tx,tracker);
-  if(discovery.items.length)await tx.query(`insert into scout.source_items(tracker_id,item_key,url,observed_version)
-   select $1,x.key,x.url,x.version from jsonb_to_recordset($2::jsonb) as x(key text,url text,version text)
-   on conflict(tracker_id,item_key) do update set url=excluded.url,observed_version=excluded.observed_version,
-   last_error=case when scout.source_items.url is distinct from excluded.url or scout.source_items.observed_version is distinct from excluded.observed_version then null else scout.source_items.last_error end,
-   pending=scout.source_items.pending or excluded.observed_version is null or scout.source_items.consumed_version is distinct from excluded.observed_version
-   where not scout.source_items.ignored and (scout.source_items.url is distinct from excluded.url or excluded.observed_version is null
-     or scout.source_items.observed_version is distinct from excluded.observed_version)`,
-   [tracker.id,JSON.stringify(discovery.items.map(i=>({key:i.key,url:i.url,version:i.version??null})))]);
+  if(discovery.items.length)await tx.query(`insert into scout.source_items(tracker_id,item_key,url)
+   select $1,x.key,x.url from jsonb_to_recordset($2::jsonb) as x(key text,url text)
+   on conflict(tracker_id,item_key) do update set url=excluded.url,pending=true,
+   last_error=case when scout.source_items.url is distinct from excluded.url then null else scout.source_items.last_error end
+   where not scout.source_items.ignored and (scout.source_items.url is distinct from excluded.url or $3::boolean and excluded.url=$4)`,
+   [tracker.id,JSON.stringify(discovery.items.map(i=>({key:i.key,url:i.url}))),sourceIsItem,tracker.url]);
   if(!discovery.retainMissing&&!discovery.unchanged&&!discovery.excluded)await tx.query('delete from scout.source_items where tracker_id=$1 and not pending and not ignored and not(item_key=any($2::text[]))',[tracker.id,discovery.items.map(i=>i.key)]);
   if(!discovery.excluded)await tx.query('update scout.trackers set discovery_request_url=$2,discovery_checked_at=$3,discovery_fingerprint=$4 where id=$1',
    [tracker.id,discovery.source.request_url,discovery.source.checked_at,discovery.source.fingerprint??null]);
@@ -23,11 +23,11 @@ export async function registerItems(db,tracker,discovery,deadline){
 }
 // Warnings can accompany success; failed investigations must remain pending.
 export async function consumeItem(tx,tracker,row,resource,lastError=null){
- const result=await tx.query(`update scout.source_items set pending=false,consumed_version=observed_version,consumed_at=clock_timestamp(),
-  request_url=coalesce($4,request_url),request_checked_at=coalesce($5::timestamptz,request_checked_at),
+ const result=await tx.query(`update scout.source_items set pending=false,consumed_at=clock_timestamp(),
+  request_url=coalesce($4,request_url),request_checked_at=case when $4::text is null then request_checked_at else $5::timestamptz end,
   request_fingerprint=case when $4::text is null then request_fingerprint else $6 end,last_error=$7
-  where tracker_id=$1 and item_key=$2 and observed_version is not distinct from $3 and pending returning item_key`,
-  [tracker.id,row.item_key,row.observed_version,resource?.request_url??null,resource?.checked_at??null,resource?.fingerprint??null,lastError]);
+  where tracker_id=$1 and item_key=$2 and url=$3 and pending returning item_key`,
+  [tracker.id,row.item_key,row.url,resource?.request_url??null,resource?.checked_at??null,resource?.fingerprint??null,lastError]);
  if(!result.rows.length)throw fail('stale_record');
 }
 export async function completeSource(db,tracker,through,deadline){

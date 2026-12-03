@@ -95,8 +95,10 @@ test('blocked pages use extraction after redirect validation and never inherit H
  const page=await readUrl('https://example.org/list',{fetch,scrape,cache,metrics,lastSuccessfulCheck:'2026-11-16T00:00:00Z',previousFingerprint:'old'});
  assert.equal(page.url,'https://example.org/blocked');assert.match(page.content,/Actual article/);assert.match(page.content,/Programme/);
  assert.equal(page.media_type,'text/markdown');assert.equal(cancelled,true);assert.equal(extractions,2);
- assert.equal(page.request_url,null);assert.equal(page.checked_at,null);assert.equal(page.fingerprint,null);assert.equal(page.unchanged,false);
+ assert.equal(page.request_url,page.url);assert.equal(page.checked_at,null);assert.match(page.fingerprint,/^[a-f0-9]{64}$/);assert.equal(page.unchanged,false);
  assert.equal((await readUrl('https://example.org/list',{fetch,scrape,cache,previousFingerprint:'old'})).unchanged,false);
+ assert.equal((await readUrl('https://example.org/list',{fetch,scrape,cache,previousRequestURL:page.url,previousFingerprint:page.fingerprint})).unchanged,true);
+ assert.equal((await readUrl('https://example.org/list',{fetch,scrape,cache,previousRequestURL:page.url+'?other',previousFingerprint:page.fingerprint})).unchanged,false);
  assert.equal(extractions,2);
 });
 
@@ -113,7 +115,7 @@ test('validated connection resets and unknown issuers use extraction at the redi
    scrape:async requested=>{extractions++;assert.equal(requested,target);return {media_type:'text/markdown',content:'Recovered article'};}};
   const page=await readUrl(url,options);
   assert.equal(page.url,target);assert.equal(page.content,'Recovered article');assert.equal(page.unchanged,false);
-  assert.equal(page.request_url,null);assert.equal(page.checked_at,null);assert.equal(page.fingerprint,null);
+  assert.equal(page.request_url,target);assert.equal(page.checked_at,null);assert.match(page.fingerprint,/^[a-f0-9]{64}$/);
   assert.equal((await readUrl(url,options)).content,'Recovered article');assert.equal(requests,2);assert.equal(extractions,1);
  }
 });
@@ -463,7 +465,7 @@ test('hosted collection recovers a connection reset through quota failover and s
  const record=(await raw.query('select * from scout.records')).rows[0];
  assert.deepEqual(record.sources,[{url:tr.url,role:'finding',name:'Ocean Institute'}]);
  const state=(await raw.query('select * from scout.trackers where id=$1',[tr.id])).rows[0];
- assert.equal(state.discovery_checked_at,null);assert.equal(state.discovery_fingerprint,null);
+ assert.equal(state.discovery_checked_at,null);assert.match(state.discovery_fingerprint,/^[a-f0-9]{64}$/);
  t.diagnostic(JSON.stringify({mocked_services_and_model:true,real_local_sql:true,cost:result.cost,source:result.source}));
 });
 
