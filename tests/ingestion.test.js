@@ -166,7 +166,7 @@ test('Terra failures retain web and native progress, save no provisional finding
  }
 });
 
-test('changed indexes leave ten completed items untouched and retry only the new pending item',async t=>{
+test('changed indexes retain completed receipts across disappearance and retry only new pending work',async t=>{
  for(const kind of ['rss','web','search'])await t.test(kind,async t=>{
   const {raw,db,tracker}=await setup(t),endpoint=kind==='search'?'https://api.tavily.com/search':feedURL;
   if(kind==='search')await raw.query("update scout.trackers set url=$2,search_query='BBNJ' where id=$1",[tracker.id,endpoint]);
@@ -192,6 +192,11 @@ test('changed indexes leave ten completed items untouched and retry only the new
   }});
   assert.equal((await run()).processed,0);assert.equal(reads,0);assert.equal(investigations,0);
   assert.equal(db.metrics.mutations,3,'Only tracker bookkeeping may change');
+  for(const listing of [completed.slice(1),[],completed]){
+   listed=listing;assert.equal((await run()).processed,0);
+   assert.deepEqual((await raw.query('select * from scout.source_items order by item_key')).rows,prior);
+  }
+  assert.equal(reads,0);assert.equal(investigations,0);
   listed=[...completed,added];broken=true;
   assert.equal((await run()).state,'deferred');assert.equal(reads,1);assert.equal(investigations,1);
   let pending=(await raw.query('select * from scout.source_items where pending')).rows;

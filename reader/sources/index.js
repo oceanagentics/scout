@@ -14,5 +14,5 @@ export async function discoverSource(tracker,options){
  if(tracker.collector==='web_page')return {native:false,items:[{key:tracker.url,url:tracker.url,source_kind:'web',content:prepared}],source};
  const rss=prepared.media_type?.includes('xml')&&/<(?:rss|feed)\b/.test(prepared.content??'');
  const discovered=rss?{items:rssItems(prepared)}:await webItems(prepared,tracker.url,options);
- return {native:false,...discovered,source};
+ return {native:false,retainMissing:true,...discovered,source};
 }
