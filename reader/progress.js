@@ -3,7 +3,7 @@ export async function verifyLease(tx,tracker){
  if(!(await tx.query(`select id from scout.trackers where id=$1 and lease_id=$2 and url=$3 and lease_until>clock_timestamp() for update`,[tracker.id,tracker.lease_id,tracker.url])).rows.length)throw fail('stale_lease');
 }
 export async function pendingItems(db,tracker){
- return (await db.query('select * from scout.source_items where tracker_id=$1 and pending order by item_key',[tracker.id])).rows;
+ return (await db.query('select * from scout.source_items where tracker_id=$1 and pending order by (last_error is not null),item_key',[tracker.id])).rows;
 }
 export async function registerItems(db,tracker,discovery,deadline){
  // Page trackers and native-file singletons have already checked the item itself.

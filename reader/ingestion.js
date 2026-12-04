@@ -12,7 +12,8 @@ export async function ingestSource(db,tracker,{modelFor,readUrl,sourceFetch,sear
  try{
  let incompleteReason=null;
  let pending=isBluesky(tracker.url)?[]:await pendingItems(db,tracker),discovery,available=new Map();
- if(!pending.length){
+ // Failed children must not hide new index entries; a singleton is its own resource.
+ if(!pending.length||tracker.collector==='web_index'&&pending.every(row=>row.last_error&&row.url!==tracker.url)){
   discovery=await discoverSource(tracker,{through,readUrl,modelFor,search,deadline,fetch:sourceFetch,signal:AbortSignal.timeout(Math.max(1,deadline-Date.now()))});
   discovery.items=discovery.items.filter(item=>item.source_kind!=='post'||scoutDay(new Date(item.published_at))>=tracker.oldest_date);
   if(!discovery.native){
