@@ -1,4 +1,5 @@
 import {randomUUID} from 'node:crypto';
+import {isDeepStrictEqual} from 'node:util';
 import {sourceLink,PUBLICATION_SCORE} from '../shared/records.js';
 import {normalizeDate,dateInterval,recordEnd} from '../shared/finding-dates.js';
 
@@ -115,7 +116,7 @@ export async function applyDecisions(tx,entries){
   const values=mergeFinding(f,target);
   if(!target&&created.has(identity))continue;
   if(!target)created.add(identity);
-  if(target&&!fields.some(k=>JSON.stringify(target[k])!==JSON.stringify(values[k]))){counts.saved++;continue;}
+  if(target&&fields.every(k=>isDeepStrictEqual(target[k],values[k]))){counts.saved++;continue;}
   const params=fields.map(k=>['sources','organizations'].includes(k)?JSON.stringify(values[k]):values[k]);
   const createdID=d.created_id??randomUUID();
   const expressions=fields.map((k,i)=>k==='organizations'?`array(select jsonb_array_elements_text($${i+1}::jsonb))`:k==='sources'?`$${i+1}::jsonb`:`$${i+1}`);

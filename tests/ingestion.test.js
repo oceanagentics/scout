@@ -478,6 +478,7 @@ test('RSS -> real provider-tool mechanics -> duplicate update -> specific Slack 
 
 test('matched updates retain new source URLs and unchanged facts; identical updates consume progress without finding writes',async t=>{
  const {raw,db,tracker}=await setup(t);
+ const namedFinding={...finding,source_name:'HSA'};
  await raw.query("update scout.trackers set url=$2,collector='web_page' where id=$1",[tracker.id,publication]);
  const id=(await raw.query('insert into scout.records(description,details,type,score,organizations,date,sources) values($1,$2,$3,$4,$5,$6,$7::jsonb) returning id',
   [finding.description,finding.details,finding.type,finding.score,finding.organizations,finding.date,JSON.stringify([{url:feedURL,role:'unclassified'}])])).rows[0].id;
@@ -487,11 +488,11 @@ test('matched updates retain new source URLs and unchanged facts; identical upda
   requests++;const body=JSON.parse(request.body),output=body.input.find(i=>i.type==='function_call_output');
   if(!output){searches++;return Response.json({status:'completed',output:[{type:'function_call',name:'search_findings',call_id:'lookup',arguments:JSON.stringify({queries:['HSA'],urls:[]})}]});}
   const candidates=JSON.parse(output.output);assert.equal(candidates.records.length,1);
-  return response(answer([update(candidates.records[0],finding)]));
+  return response(answer([update(candidates.records[0],namedFinding)]));
  }})});
  const first=await run();assert.equal(first.state,'saved');assert.equal(first.created,0);assert.equal(first.changed,1);assert.equal(first.processed,1);
  const record=(await raw.query('select * from scout.records where id=$1',[id])).rows[0];
- assert.deepEqual(record,{...original,sources:[...original.sources,{url:publication,role:'finding'}],modified:record.modified});
+ assert.deepEqual(record,{...original,sources:[...original.sources,{url:publication,role:'finding',name:'HSA'}],modified:record.modified});
  assert.deepEqual(record.modified.slice(0,-1),original.modified);
  const firstCost={...db.metrics};version++;
  const second=await run();assert.equal(second.state,'saved');assert.equal(second.created,0);assert.equal(second.changed,0);assert.equal(second.saved,1);assert.equal(second.processed,1);
@@ -499,6 +500,9 @@ test('matched updates retain new source URLs and unchanged facts; identical upda
  assert.deepEqual((await raw.query('select * from scout.records where id=$1',[id])).rows[0],record);
  assert.equal((await raw.query('select pending from scout.source_items')).rows[0].pending,false);
  t.diagnostic(JSON.stringify({mocked_model:true,first_sql_cost:firstCost,identical_update_sql_cost:Object.fromEntries(Object.keys(firstCost).map(k=>[k,db.metrics[k]-firstCost[k]])),identical_finding_writes:0}));
+ namedFinding.source_name='High Seas Alliance';version++;
+ assert.equal((await run()).changed,1);
+ assert.equal((await raw.query('select sources from scout.records where id=$1',[id])).rows[0].sources.find(s=>s.url===publication).name,'High Seas Alliance');
 });
 
 test('collection can investigate past 100 seconds and commit after 120 before its lease expires',async t=>{
