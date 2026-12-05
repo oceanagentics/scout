@@ -59,7 +59,7 @@ test('local tracker diagnostic uses an explicit model with only a tracker read s
     assert.equal(body.model,'gpt-5.6-terra');assert.equal(body.reasoning.effort,'low');
     if(!output)return Response.json({status:'completed',output:[{type:'function_call',name:'search_findings',call_id:'search',arguments:JSON.stringify({queries:['Organizer'],urls:[]})}]});
     return Response.json({status:'completed',usage:{input_tokens:400,output_tokens:200,total_tokens:600},
-      output:[{type:'message',content:[{type:'output_text',text:JSON.stringify({status:'complete',decisions:[{action:'create',id:null,fields:{...event,details:null,supporting_urls:[]},reason:null}]})}]}]});
+      output:[{type:'message',content:[{type:'output_text',text:JSON.stringify({status:'complete',published_on:null,decisions:[{action:'create',id:null,fields:{...event,details:null,supporting_urls:[]},reason:null}]})}]}]});
   }});
   assert.equal(generations,4);assert.equal(result.result.state,'saved');
   assert.equal(result.records.length,1);assert.equal(result.records[0].date,'2099-12-10');assert.equal(result.records[0].starttime,'13:30');
@@ -85,7 +85,7 @@ test('local diagnostics copy the search query and topic and enumerate URLs witho
    assert.equal(url,'https://api.openai.com/v1/responses');generations++;
    const body=JSON.parse(request.body);assert.ok(body.text.format.schema.properties.decisions);
    assert.equal(JSON.parse(body.input[0].content[0].text).input.url,source);
-   return Response.json({status:'completed',output:[{type:'message',content:[{type:'output_text',text:JSON.stringify({status:'complete',decisions:[]})}]}]});
+   return Response.json({status:'completed',output:[{type:'message',content:[{type:'output_text',text:JSON.stringify({status:'complete',published_on:null,decisions:[]})}]}]});
   }});
  assert.equal(searches,1);assert.equal(generations,1);assert.equal(result.result.processed,1);assert.equal(result.result.state,'no_findings');
  assert.deepEqual(result.result.source.search,{requests:1,results:1,declared_credits:1});

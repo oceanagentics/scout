@@ -35,7 +35,7 @@ test('investigation passes the collection cutoff and accepts only whole scores f
       {oldestDate:'2026-10-17',through:'2026-11-17T12:00:00Z',modelFor:(_item,{functions})=>async(_instruction,input)=>{
         assert.equal(input.oldest_date,'2026-10-17');
         await functions[0].run({queries:['Ocean Institute'],urls:[]});
-        return {status:'complete',decisions:[{action:'create',id:null,reason:null,fields:{description:'A finding',score,organizations:[],supporting_urls:[]}}]};
+        return {status:'complete',published_on:null,decisions:[{action:'create',id:null,reason:null,fields:{description:'A finding',score,organizations:[],supporting_urls:[]}}]};
       }});
     if(score===null||Number.isInteger(score)&&score>=0&&score<=100)assert.equal((await run()).decisions[0].fields.score,score);
     else await assert.rejects(run(),{reason:'invalid_output'});
@@ -283,7 +283,7 @@ const driver=raw=>({unsafe:async(q,p=[])=>{const r=await raw.query(q,p);r.rows.c
 const tracker=async raw=>(await raw.query("insert into scout.trackers(name,url,collector,cadence,enabled) values('Tracker','https://example.org/list?raw=%2B','web_page','1 day',true) returning *")).rows[0];
 const due=raw=>raw.exec("update scout.trackers set last_checked_at=clock_timestamp()-cadence-interval '1 second'");
 const event={description:'BBNJ implementation workshop',type:'event',score:85,organizations:['Ocean Institute'],date:'2026-10',starttime:null,timezone:null};
-const answer=(records=[event])=>({status:'complete',decisions:records.map(fields=>({action:'create',id:null,fields:{...fields,organizations:fields.organizations??[],supporting_urls:[]},reason:null}))});
+const answer=(records=[event])=>({status:'complete',published_on:null,decisions:records.map(fields=>({action:'create',id:null,fields:{...fields,organizations:fields.organizations??[],supporting_urls:[]},reason:null}))});
 const secret='sb_secret_reader_test';
 
 test('caller cancellation cannot replace the collection deadline on source reads',async t=>{

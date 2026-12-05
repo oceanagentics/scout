@@ -3,7 +3,7 @@ import {investigate} from './investigate.js';
 import {applyDecisions,proposedFindings} from './findings.js';
 import {verifyLease,pendingItems,registerItems,consumeItem,completeSource} from './progress.js';
 import {cbdRequest,prepareCBD} from './sources/cbd.js';
-import {scoutDay} from '../shared/finding-dates.js';
+import {isExpiredPublication,scoutDay} from '../shared/finding-dates.js';
 import {modelErrorReason} from './models/contract.js';
 export async function ingestSource(db,tracker,{modelFor,readUrl,sourceFetch,search,deadline,through}){
  const commitDeadline=Date.parse(through)+130000;
@@ -12,6 +12,14 @@ export async function ingestSource(db,tracker,{modelFor,readUrl,sourceFetch,sear
  try{
  let incompleteReason=null;
  let pending=isBluesky(tracker.url)?[]:await pendingItems(db,tracker),discovery,available=new Map();
+ if(tracker.collector==='web_index'){
+  for(const row of pending.filter(row=>isExpiredPublication(row.published_on,tracker.oldest_date))){
+   if(Date.now()>=deadline)throw Object.assign(new Error('runtime_bound'),{reason:'runtime_bound'});
+   await db.transaction(async tx=>{await verifyLease(tx,tracker);await consumeItem(tx,tracker,row,null);},{deadline:commitDeadline});
+   result.processed++;result.diagnostics.push({url:row.url,reason:'source_expired'});
+  }
+  pending=pending.filter(row=>!isExpiredPublication(row.published_on,tracker.oldest_date));
+ }
  // Failed children must not hide new index entries; a singleton is its own resource.
  if(!pending.length||tracker.collector==='web_index'&&pending.every(row=>row.last_error&&row.url!==tracker.url)){
   discovery=await discoverSource(tracker,{through,readUrl,modelFor,search,deadline,fetch:sourceFetch,signal:AbortSignal.timeout(Math.max(1,deadline-Date.now()))});
@@ -51,6 +59,14 @@ export async function ingestSource(db,tracker,{modelFor,readUrl,sourceFetch,sear
  }else for(const row of pending){
   if(Date.now()>=deadline)throw Object.assign(new Error('runtime_bound'),{reason:'runtime_bound'});
   let item=available.get(row.item_key);
+  if(item?.url!==row.url)item=null;
+  if(tracker.collector==='web_index'){
+   row.published_on??=item?.published_on??null;
+   if(isExpiredPublication(row.published_on,tracker.oldest_date)){
+    await db.transaction(async tx=>{await verifyLease(tx,tracker);await consumeItem(tx,tracker,row,null);},{deadline:commitDeadline});
+    result.processed++;result.diagnostics.push({url:row.url,reason:'source_expired'});continue;
+   }
+  }
   const request=cbdRequest(row.url)??row.url;
   let content=item?.content?.request_url===request?item.content:null,investigation,lastError=null,errorDiagnostics;
   const entries=[],evidence=new Map();
@@ -64,8 +80,15 @@ export async function ingestSource(db,tracker,{modelFor,readUrl,sourceFetch,sear
     content=item.content;lastError=error.reason;errorDiagnostics=error.diagnostics;
    }
    if(!content.unchanged){
-    item={...item,key:row.item_key,url:row.url,source_kind:'web',content};
+    item={...item,key:row.item_key,url:row.url,source_kind:'web',collector:tracker.collector,published_on:row.published_on,content};
     investigation=await investigate(db,item,{modelFor,deadline,readUrl,oldestDate:tracker.oldest_date,through,evidence});
+    if(tracker.collector==='web_index'){
+     row.published_on=investigation.published_on??row.published_on;
+     if(isExpiredPublication(row.published_on,tracker.oldest_date)){
+      investigation.decisions=[];investigation.lookups=[];
+      result.diagnostics.push({url:row.url,reason:'source_expired'});
+     }
+    }
     if(investigation.decisions.some(d=>['create','update'].includes(d.action)&&d.fields.score>0)){
      result.diagnostics.push({...investigation.diagnostics,invalid_fields:investigation.invalid_fields});
      const retained=investigation.decisions.filter(d=>!['create','update'].includes(d.action)||d.fields.score===0||d.fields.score===null);
@@ -75,7 +98,14 @@ export async function ingestSource(db,tracker,{modelFor,readUrl,sourceFetch,sear
       const terra=await investigate(db,item,{modelFor,model:'gpt-6.1-terra',deadline,readUrl,oldestDate:tracker.oldest_date,through,proposed:proposedFindings(entries),evidence,previous:investigation});
       if(terra.diagnostics?.attempts?.some(attempt=>attempt.diagnostics?.retrieval?.some(r=>r.status==='NATIVE_INPUT_FAILED')))
        throw Object.assign(new Error('url_retrieval_failed'),{reason:'url_retrieval_failed',diagnostics:terra.diagnostics});
-      terra.resource??=investigation.resource;investigation=terra;
+      terra.resource??=investigation.resource;terra.published_on??=investigation.published_on;investigation=terra;
+      if(tracker.collector==='web_index'){
+       row.published_on=investigation.published_on??row.published_on;
+       if(isExpiredPublication(row.published_on,tracker.oldest_date)){
+        entries.length=0;investigation.decisions=[];investigation.lookups=[];
+        result.diagnostics.push({url:row.url,reason:'source_expired'});
+       }
+      }
      }catch(error){throw Object.assign(new Error('terra_failed'),{reason:'terra_failed',diagnostics:{...error.diagnostics,cause:modelErrorReason(error)}});}
     }
     entries.push({item,investigation});

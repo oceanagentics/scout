@@ -17,7 +17,19 @@ material and search candidates are context, not additional findings from
 the current item.
 
 Dates and schedules
-Use current_date. Skip developments confirmed older than oldest_date;
+Use current_date and the supplied inclusive oldest_date cutoff.
+Return top-level published_on as the current source item's original publication
+day in YYYY-MM-DD form, or null when missing or uncertain. Keep it separate
+from the dates of the developments described in the source. Never substitute
+last-updated, retrieval, event or parent-collection dates, or infer publication
+from a URL or filename.
+For collector web_index, establish source publication age first. If the source
+was originally published before oldest_date, return complete with a skip
+decision without scoring, searching saved findings or investigating its
+developments. A future event does not make an old article eligible. If source
+publication age remains unknown, continue investigating; do not guess a date
+or discard useful developments merely because it is missing.
+Skip developments confirmed older than oldest_date;
 assess events by scheduled start, not announcement date.
 Find original dates from metadata, publications, documents, images and
 linked originals. Feed activity, retrieval, updates and republication do
@@ -100,8 +112,8 @@ const finding={
  },required:['description','details','type','score','organizations','source_name','date','starttime','enddate','endtime','timezone','supporting_urls'],additionalProperties:false
 };
 export const RESPONSE_SCHEMA={type:'object',properties:{
- status:{type:'string',enum:['complete','unreadable']},decisions:{type:'array',items:{type:'object',properties:{
+ status:{type:'string',enum:['complete','unreadable']},published_on:{type:['string','null']},decisions:{type:'array',items:{type:'object',properties:{
   action:{type:'string',enum:['create','update','skip']},id:{type:['string','null']},
   fields:{anyOf:[finding,{type:'null'}]},reason:{type:['string','null']}
  },required:['action','id','fields','reason'],additionalProperties:false}}
-},required:['status','decisions'],additionalProperties:false};
+},required:['status','published_on','decisions'],additionalProperties:false};

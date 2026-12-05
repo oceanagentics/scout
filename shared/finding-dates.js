@@ -12,6 +12,10 @@ export function dateInterval(date){
   const end=precision==='year'?value+'-12-31':precision==='month'?last.toISOString().slice(0,10):start;
   return [start,end];
 }
+export function isExpiredPublication(publishedOn,oldestDate){
+  const span=dateInterval({value:publishedOn,precision:'day'});
+  return span!==null&&span[1]<oldestDate;
+}
 export function normalizeDate(date){
   if(!dateInterval(date))throw new Error('Date requires a real calendar value with matching precision');
   if(Object.keys(date).some(k=>!['value','precision','time','zone'].includes(k)))throw new Error('Unexpected date field; UTC is derived, never supplied');

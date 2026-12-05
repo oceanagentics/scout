@@ -15,7 +15,7 @@ const publication='https://example.org/articles/chm',feedURL='https://example.or
 const finding={description:'HSA: Clearing-House Mechanism technical webinar',details:'A technical demonstration of information-sharing tools.',type:'event',score:85,organizations:['HSA'],date:'2099-12-10',starttime:null,timezone:null,enddate:null,endtime:null,supporting_urls:[]};
 const create=fields=>({action:'create',id:null,fields,reason:null});
 const update=(r,fields)=>({action:'update',id:r.id,fields,reason:null});
-const answer=decisions=>({status:'complete',decisions});
+const answer=decisions=>({status:'complete',published_on:null,decisions});
 const response=output=>Response.json({status:'completed',output:[{type:'message',content:[{type:'output_text',text:JSON.stringify(output)}]}]});
 const rss=(entries=[['a',publication,'CHM webinar']])=>new Response('<rss version="2.0"><channel>'+entries.map(([id,url,title])=>`<item><guid>${id}</guid><link>${url}</link><title>${title}</title><description>Summary ${title}</description></item>`).join('')+'</channel></rss>',{headers:{'content-type':'application/rss+xml'}});
 async function setup(t,{before=false}={}){
@@ -843,6 +843,8 @@ test('migration preserves IDs, timestamps and source URLs; reset clears only ope
 test('RSS handles GUIDs, entities and Atom links, while webpage discovery keeps observed specific URLs',async t=>{
  const atom=rssItems({url:feedURL,media_type:'application/atom+xml',content:'<feed xmlns="http://www.w3.org/2005/Atom"><entry><id>stable</id><link href="https://example.org/article"/><title>A &amp; B</title><summary>Useful</summary></entry></feed>'});
  assert.equal(atom[0].key,'stable');assert.equal(atom[0].content.content.title,'A & B');
+ const dated=rssItems({url:feedURL,content:'<feed><entry><link href="https://example.org/dated"/><published>2026-10-17T03:59:59Z</published><updated>2026-11-17T12:00:00Z</updated></entry><entry><link href="https://example.org/unknown"/><updated>2026-11-17T12:00:00Z</updated></entry></feed>'});
+ assert.deepEqual(dated.map(i=>i.published_on),['2026-10-16',null]);
  const {raw,db,tracker}=await setup(t);let discoveries=0,investigations=0;
  const result=await intake(db,{trackerId:tracker.id,sourceFetch:async()=>new Response('<main><a href="/articles/chm">CHM news</a></main>',{headers:{'content-type':'text/html'}}),modelFor:(item,options)=>async(_p,_input,schema)=>{
   if(schema.properties.items){discoveries++;return {items:[{url:publication,summary:'CHM news'},{url:'https://example.org/invented',summary:'Unobserved'}]};}
@@ -999,23 +1001,86 @@ test('expired original posts, including recent reposts, make zero model calls an
  assert.equal(included.processed,1);assert.equal(calls,1);
 });
 
-test('old web and RSS publication hints permit new URLs; confirmed old findings remain unsaved',async t=>{
+test('Index discovery excludes expired publications before registration or article reads, retaining unknown and cutoff-day entries',async t=>{
  t.mock.timers.enable({apis:['Date'],now:new Date('2026-11-17T12:00:00Z')});
  for(const kind of ['web','rss']){
-  const {raw,db,tracker}=await setup(t);let version=0,investigations=0;
+  const {raw,db,tracker}=await setup(t),reads=[],investigated=[];
+  const publications=[['old','2000-01-01'],['unknown',null],['invalid','2026-02-30'],['boundary','2026-10-17']];
   const run=()=>intake(db,{trackerId:tracker.id,sourceFetch:async url=>{
-   if(url===feedURL&&kind==='rss')return new Response(`<rss version="2.0"><channel><item><guid>stable</guid><link>${publication}?revision=${version}</link><title>Webinar ${version}</title><pubDate>Sat, 01 Jan 2000 12:00:00 GMT</pubDate></item></channel></rss>`,{headers:{'content-type':'application/rss+xml'}});
-   return new Response(`<main><time datetime="2000-01-01">Published January 1, 2000</time>`+(url===feedURL?`<a href="${publication}?revision=${version}">Webinar ${version}</a>`:`Updated webinar ${version}`)+'</main>',{headers:{'content-type':'text/html'}});
-  },modelFor:(_item,options)=>async(_p,input,schema)=>{
-   if(schema.properties.items)return {items:[{url:publication+'?revision='+version,summary:'Published January 1, 2000; updated webinar'}]};
-   investigations++;assert.equal(input.current_date,'2026-11-17');assert.equal(input.oldest_date,'2026-10-17');
-   const found=await options.functions[0].run({queries:['HSA'],urls:[]}),fields={...finding,details:'Revision '+version};
-   return answer([found.count?update(found.records[0],fields):create(fields),create({...finding,description:'Old report',type:'announcement',date:'2000-01-01'})]);
+   reads.push(url);
+   if(url===feedURL&&kind==='rss')return new Response('<rss version="2.0"><channel>'+publications.map(([key,date])=>`<item><guid>${key}</guid><link>${publication}/${key}</link><title>${key}</title>${date?`<pubDate>${date}</pubDate>`:''}</item>`).join('')+'</channel></rss>',{headers:{'content-type':'application/rss+xml'}});
+   return new Response('<main>'+(url===feedURL?publications.map(([key])=>`<a href="${publication}/${key}">${key}</a>`).join(''):'Article')+'</main>',{headers:{'content-type':'text/html'}});
+  },modelFor:()=>async(_p,input,schema)=>{
+   assert.equal(input.current_date,'2026-11-17');assert.equal(input.oldest_date,'2026-10-17');
+   if(schema.properties.items)return {items:publications.map(([key,published_on])=>({url:publication+'/'+key,summary:key,published_on}))};
+   investigated.push(input.url);return answer([]);
   }});
-  assert.equal((await run()).created,1);version++;assert.equal((await run()).changed,1);
-  const records=(await raw.query('select description,details from scout.records')).rows;
-  assert.deepEqual(records,[{description:finding.description,details:'Revision 1'}]);assert.equal(investigations,4);
-  assert.equal((await run()).processed,0);assert.equal(investigations,4);
+  assert.equal((await run()).processed,3);
+  const rows=(await raw.query('select url,published_on::text,pending from scout.source_items order by url')).rows;
+  assert.deepEqual(rows,publications.filter(([key])=>key!=='old').map(([key,date])=>({url:publication+'/'+key,published_on:key==='invalid'?null:date,pending:false})).sort((a,b)=>a.url.localeCompare(b.url)));
+  assert.equal(reads.includes(publication+'/old'),false);assert.equal(investigated.length,3);
+  assert.equal((await run()).processed,0);assert.equal(investigated.length,3);
+ }
+});
+
+test('expired pending Index receipts complete without article reads and preserve previously committed HTTP metadata',async t=>{
+ t.mock.timers.enable({apis:['Date'],now:new Date('2026-11-17T12:00:00Z')});
+ const {raw,db,tracker}=await setup(t);
+ await raw.query(`insert into scout.source_items(tracker_id,item_key,url,published_on,last_error,request_url,request_checked_at,request_fingerprint)
+  values($1,'old',$2,'2026-10-16','runtime_bound',$2,'2026-10-01',repeat('a',64))`,[tracker.id,publication]);
+ const before=(await raw.query('select request_url,request_checked_at,request_fingerprint from scout.source_items')).rows[0];
+ const result=await intake(db,{trackerId:tracker.id,sourceFetch:async url=>{assert.equal(url,feedURL);return rss([]);},modelFor:()=>assert.fail('Expired pending must not invoke models')});
+ assert.equal(result.processed,1);assert.equal(result.saved,0);
+ const row=(await raw.query('select * from scout.source_items')).rows[0];
+ assert.equal(row.pending,false);assert.ok(row.consumed_at);assert.equal(row.last_error,null);
+ for(const key of Object.keys(before))assert.deepEqual(row[key],before[key]);
+ assert.ok(result.diagnostics.some(d=>d.reason==='source_expired'));
+ t.diagnostic(JSON.stringify({mocked_source:true,real_local_sql:true,cost:db.metrics,article_reads:0,model_calls:0}));
+});
+
+test('rediscovered publication dates close matching pending URLs without transferring dates across changed feed URLs',async t=>{
+ t.mock.timers.enable({apis:['Date'],now:new Date('2026-11-17T12:00:00Z')});
+ for(const changedURL of [false,true]){
+  const {raw,db,tracker}=await setup(t);let articleReads=0,calls=0;
+  await raw.query("insert into scout.source_items(tracker_id,item_key,url,last_error) values($1,'stable',$2,'runtime_bound')",[tracker.id,publication]);
+  const result=await intake(db,{trackerId:tracker.id,sourceFetch:async url=>{
+   if(url===feedURL)return new Response(`<rss><channel><item><guid>stable</guid><link>${publication}${changedURL?'?changed=1':''}</link><pubDate>2000-01-01</pubDate></item></channel></rss>`,{headers:{'content-type':'application/rss+xml'}});
+   assert.equal(url,publication);articleReads++;return new Response('Original URL, unknown publication date',{headers:{'content-type':'text/plain'}});
+  },modelFor:()=>async()=>{calls++;return answer([]);}});
+  assert.equal(result.processed,1);assert.equal(articleReads,changedURL?1:0);assert.equal(calls,changedURL?1:0);
+  assert.deepEqual((await raw.query('select url,published_on::text,pending from scout.source_items')).rows,[{url:publication,published_on:changedURL?null:'2000-01-01',pending:false}]);
+ }
+});
+
+test('publication dates established during either Index model pass block all findings, including future events and retained zero scores',async t=>{
+ t.mock.timers.enable({apis:['Date'],now:new Date('2026-11-17T12:00:00Z')});
+ for(const oldPass of ['gpt-6-luna','gpt-6.1-terra']){
+  const {raw,db,tracker}=await setup(t),models=[];
+  const result=await intake(db,{trackerId:tracker.id,sourceFetch:async url=>url===feedURL?rss():new Response('<main>Future webinar; original publication January 2000.</main>',{headers:{'content-type':'text/html'}}),
+   modelFor:(_item,options)=>async()=>{
+    models.push(options.model);await options.functions[0].run({queries:['HSA'],urls:[]});
+    return {...answer([create(finding),create({...finding,description:'Zero-score stale source',score:0})]),published_on:options.model===oldPass?'2000-01-01':null};
+   }});
+  assert.equal(result.state,'no_findings');assert.equal(result.processed,1);
+  assert.deepEqual(models,oldPass==='gpt-6-luna'?['gpt-6-luna']:['gpt-6-luna','gpt-6.1-terra']);
+  assert.equal((await raw.query('select count(*)::int n from scout.records')).rows[0].n,0);
+  assert.deepEqual((await raw.query('select pending,published_on::text from scout.source_items')).rows,[{pending:false,published_on:'2000-01-01'}]);
+ }
+});
+
+test('unknown Index publication dates remain eligible and finding dates retain event meaning; Page checks are not publication gated',async t=>{
+ t.mock.timers.enable({apis:['Date'],now:new Date('2026-11-17T12:00:00Z')});
+ for(const collector of ['web_index','web_page']){
+  const {raw,db,tracker}=await setup(t);let calls=0;
+  await raw.query('update scout.trackers set collector=$2 where id=$1',[tracker.id,collector]);
+  const run=()=>intake(db,{trackerId:tracker.id,sourceFetch:async url=>collector==='web_index'&&url===feedURL?rss():new Response('<main>Future webinar</main>',{headers:{'content-type':'text/html'}}),
+   modelFor:(_item,options)=>async()=>{
+    calls++;await options.functions[0].run({queries:['HSA'],urls:[]});
+    return {...answer([create(finding)]),published_on:collector==='web_page'?'2000-01-01':null};
+   }});
+  assert.equal((await run()).created,1);assert.equal(calls,2);
+  assert.equal((await raw.query('select date from scout.records')).rows[0].date,'2099-12-10');
+  assert.equal((await run()).processed,0);assert.equal(calls,2);
  }
 });
 

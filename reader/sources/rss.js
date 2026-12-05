@@ -1,5 +1,6 @@
 import {XMLParser,XMLValidator} from 'fast-xml-parser';
 import {sourceLink} from '../../shared/records.js';
+import {dateInterval,scoutDay} from '../../shared/finding-dates.js';
 const list=value=>value==null?[]:Array.isArray(value)?value:[value];
 const text=value=>typeof value==='object'&&value!==null?value['#text']??'':String(value??'');
 export function rssItems(source){
@@ -11,8 +12,9 @@ export function rssItems(source){
   const url=sourceLink(link);if(!url)return [];
   const key=text(entry.guid??entry.id)||url;
   const content={title:text(entry.title),summary:text(entry.description??entry.summary),content:text(entry['content:encoded']??entry.content),published:text(entry.pubDate??entry.published),updated:text(entry.updated)};
-  const parsed=Date.parse(content.published);
-  return [{key,url,published_at:Number.isFinite(parsed)?new Date(parsed).toISOString():null,source_kind:'web',
+  const parsed=/[T\s]\d{1,2}:\d{2}/.test(content.published)?Date.parse(content.published):NaN;
+  const published_on=dateInterval({value:content.published,precision:'day'})?.[0]??(Number.isFinite(parsed)?scoutDay(new Date(parsed)):null);
+  return [{key,url,published_on,source_kind:'web',
    content:{url:source.url,media_type:source.media_type,content}}];
  });
 }

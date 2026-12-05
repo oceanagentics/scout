@@ -1,6 +1,6 @@
 import {INTAKE_INSTRUCTION,RESPONSE_SCHEMA} from './instructions.js';
 import {searchFindings,normalizeFinding} from './findings.js';
-import {findingInterval,scoutDay} from '../shared/finding-dates.js';
+import {dateInterval,findingInterval,scoutDay} from '../shared/finding-dates.js';
 const fail=reason=>Object.assign(new Error(reason),{reason});
 export async function investigate(db,item,{modelFor,deadline,readUrl,oldestDate,through,proposed=[],model='gpt-6-luna',evidence=new Map(),previous=null}){
  const original=item.content?.url?item.content:{url:item.url,content:item.content};
@@ -19,6 +19,7 @@ export async function investigate(db,item,{modelFor,deadline,readUrl,oldestDate,
  const validate=answer=>{
   if(answer.status==='unreadable')throw fail('model_unreadable');
   if(answer.status!=='complete'||!Array.isArray(answer.decisions))throw fail('invalid_output');
+  if(!Object.hasOwn(answer,'published_on')||answer.published_on!==null&&typeof answer.published_on!=='string')throw fail('invalid_output');
   const candidates=[...lookups.flatMap(l=>l.records),...proposed];
   for(const d of answer.decisions){
    if(!['create','update','skip'].includes(d?.action))throw fail('invalid_output');
@@ -31,6 +32,7 @@ export async function investigate(db,item,{modelFor,deadline,readUrl,oldestDate,
   }
  };
  const answer=await modelFor(item,{model,deadline,readUrl:read,functions,validate})(INTAKE_INSTRUCTION,{url:item.url,source_kind:item.source_kind,
+  collector:item.collector??null,published_on:item.published_on??null,
   current_date:scoutDay(new Date(through)),oldest_date:oldestDate,content:item.content,...(supplied.length?{evidence:supplied}:{}),
   ...(suggestedUpdates.length?{suggested_updates:suggestedUpdates}:{})},RESPONSE_SCHEMA);
  validate(answer);
@@ -41,5 +43,7 @@ export async function investigate(db,item,{modelFor,deadline,readUrl,oldestDate,
   d.fields.supporting_urls=d.fields.supporting_urls.filter(url=>readURLs.has(url));
   const [,latest]=findingInterval(normalizeFinding(d.fields,item.url));return !latest||latest>=oldestDate;
  });
- return {decisions,lookups,invalid_fields,resource,diagnostics:answer._diagnostics};
+ const published_on=dateInterval({value:answer.published_on,precision:'day'})?.[0]??null;
+ if(answer.published_on!==null&&!published_on)invalid_fields.published_on=1;
+ return {decisions,published_on,lookups,invalid_fields,resource,diagnostics:answer._diagnostics};
 }
