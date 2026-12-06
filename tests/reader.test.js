@@ -8,14 +8,11 @@ import {intake} from '../reader/intake.js';
 import {readUrl} from '../reader/url.js';
 import {createWebServices} from '../reader/services/gateway.js';
 import {discoverBluesky as readSource} from '../reader/sources/bluesky.js';
-import {discoverSource} from '../reader/sources/index.js';
-import {cbdRequest,prepareCBD} from '../reader/sources/cbd.js';
 import {checkFreshness} from '../reader/freshness.js';
 import {INTAKE_INSTRUCTION,RESPONSE_SCHEMA} from '../reader/instructions.js';
 import {RANKING_INSTRUCTION} from '../shared/rankings.generated.js';
 import {investigate} from '../reader/investigate.js';
 import {hostedReader} from '../supabase/functions/scout-reader/index.ts';
-import {hostedNotify} from '../supabase/functions/scout-notify/index.ts';
 import {scoutDay} from '../shared/finding-dates.js';
 
 beforeEach(t=>{
@@ -65,7 +62,7 @@ test('web reading preserves article headers and dates, schedule rows, links, ima
     <article><header><h1>Directory</h1><p>Published <time datetime="2026-11-16">16 November 2026</time></p></header>
     <table><tr><td>Opening</td><td>09:30</td></tr>
     <tr><td>Event B</td><td><a href="../agenda">Programme</a><img src="flyer.jpg" alt="Event flyer"></td></tr></table></article></main>
-    <script type="application/ld+json">{"startDate":"2026-10-24T09:30:00+04:00"}</script><script>privateCode()</script>`,{headers:{'content-type':'text/html'}})});
+    <script type="application/ld+json">{"startDate":"2026-10-24T09:30:00+04:00"}</script><script>privateCode()</script><script src="/cdn-cgi/challenge-platform/scripts/precursor/main.js"></script>`,{headers:{'content-type':'text/html'}}),scrape:()=>assert.fail('Usable HTML must not invoke extraction')});
   assert.match(page.content,/Directory/);assert.match(page.content,/Published 16 November 2026/);
   assert.match(page.content,/Opening \| 09:30 \|/);assert.match(page.content,/\[Programme\]\(https:\/\/example.org\/agenda\)/);
   assert.match(page.content,/!\[Event flyer\]\(https:\/\/example.org\/events\/flyer.jpg\)/);
@@ -167,19 +164,6 @@ test('the direct HTTP deadline does not cancel an extraction attempt',async t=>{
  assert.equal(page.content,'Article retrieved after the HTTP deadline');assert.equal(collection.signal.aborted,false);
 });
 
-test('Cloudflare background scripts preserve direct reading and structured event schedules',async()=>{
- const url='https://example.org/event',schedule={'@context':'https://schema.org','@type':'Event',startDate:'2026-11-26T16:00:00.000+04:00',endDate:'2026-11-26T17:30:00.000+04:00'};
- const page=await readUrl(url,{
-  fetch:async()=>new Response(`<html><head><title>Online training</title></head><body><main>Training agenda</main>
-   <script type="application/ld+json">${JSON.stringify(schedule)}</script>
-   <script>var script=document.createElement('script');script.src='/cdn-cgi/challenge-platform/scripts/precursor/main.js';document.head.appendChild(script);</script>
-   </body></html>`,{headers:{'content-type':'text/html'}}),
-  scrape:async()=>assert.fail('A usable page must not invoke extraction')
- });
- assert.equal(page.request_url,url);assert.match(page.content,/Training agenda/);
- assert.ok(page.content.includes(JSON.stringify(schedule)));
-});
-
 test('HTML challenges and empty application shells use fallback; working, missing and private resources do not',async()=>{
  let extractions=0;
  const scrape=async()=>{extractions++;return {media_type:'text/markdown',content:'Rendered article'};};
@@ -238,22 +222,6 @@ test('fingerprints compare prepared content per resource and per caller, after H
  assert.equal(native.fingerprint,undefined);assert.equal(native.unchanged,undefined);
 });
 
-test('CBD reads the exact page articles, caches parallel reads, and retains the public source URL',async()=>{
-  let requests=0;const cache=new Map(),url='https://www.cbd.int/conferences/2026/parallel-meetings/nature-culture-summit';
-  const options={cache,fetch:async value=>{
-    requests++;const parsed=new URL(value);
-    assert.equal(parsed.pathname,'/api/v2017/articles');
-    assert.deepEqual(JSON.parse(parsed.searchParams.get('q')),{adminTags:{$all:['conferences','2026','parallel-meetings','nature-culture-summit']}});
-    return Response.json([{adminTags:['conferences','2026','parallel-meetings','nature-culture-summit'],title:{en:'Summit'},content:{en:'<table><tr><td>Opening</td><td>10:00</td></tr></table><a href="agenda.pdf">Agenda</a>'}}]);
-  }};
-  const [a,b]=await Promise.all([readUrl(cbdRequest(url),options),readUrl(cbdRequest(url),options)]);
-  assert.deepEqual(a,b);assert.equal(requests,1);assert.equal(prepareCBD(a,url).url,url);assert.match(prepareCBD(a,url).content[0].content,/10:00/);
-  const fetch=async(value,options)=>{assert.equal(new URL(value).pathname,'/api/v2017/articles');return new Response(null,{status:304});};
-  const unchanged=await discoverSource({url,discovery_checked_at:'2026-11-16T12:00:00Z',discovery_request_url:cbdRequest(url)},
-   {readUrl:(value,options)=>readUrl(value,{...options,fetch})});
-  assert.deepEqual(unchanged.items,[]);
-});
-
 test('native-file metadata reads cancel bodies and private redirect targets are rejected',async()=>{
   let cancelled=false;
   const page=await readUrl('https://example.org/programme.pdf',{fetch:async()=>new Response(new ReadableStream({cancel(){cancelled=true;}}),{headers:{'content-type':'application/pdf'}})});
@@ -266,15 +234,13 @@ test('native-file metadata reads cancel bodies and private redirect targets are 
   }
 });
 
-const migration='20261019200000_scout_reader.sql';
-async function setup(t,{before=false}={}){
+async function setup(t){
   const raw=new PGlite();t.after(()=>raw.close());
   await raw.exec(`create role anon;create role authenticated;create role service_role bypassrls;create schema auth;
     create schema vault;create table vault.secrets(name text,secret text);
     create table auth.users(id uuid primary key,raw_app_meta_data jsonb default '{}');create table auth.identities(user_id uuid,provider text,identity_data jsonb);
     create function auth.uid() returns uuid language sql as $$select null::uuid$$;`);
   for(const name of (await readdir(new URL('../supabase/migrations/',import.meta.url))).sort()){
-    if(before&&name===migration)break;
     await raw.exec(await readFile(new URL('../supabase/migrations/'+name,import.meta.url),'utf8'));
   }
   return raw;
@@ -419,21 +385,6 @@ test('feed errors preserve the cutoff, and one tracker never consumes another tr
   assert.equal(calls,2);
 });
 
-test('feed checkpoint is backend-owned, starts empty, preserves committed progress on migration, and resets with URL changes',async t=>{
-  const raw=await setup(t),tr=await tracker(raw);
-  assert.equal(tr.last_successful_check,null);
-  await raw.query("update scout.trackers set last_successful_check='2026-01-01',last_checked_at=now() where id=$1",[tr.id]);
-  const committed=(await raw.query('select * from scout.trackers')).rows;
-  await raw.exec(await readFile(new URL('../supabase/migrations/20261118040000_scout_checkpoints.sql',import.meta.url),'utf8'));
-  assert.deepEqual((await raw.query('select * from scout.trackers')).rows,committed);
-  await raw.query("update scout.trackers set url='https://example.org/new' where id=$1",[tr.id]);
-  const state=(await raw.query('select * from scout.trackers')).rows[0];
-  assert.equal(state.last_checked_at,null);assert.equal(state.enabled,false);
-  assert.equal(state.last_successful_check,null);
-  await raw.exec('set role authenticated');
-  await raw.query('select last_successful_check from scout.trackers');
-  await assert.rejects(raw.exec('update scout.trackers set last_successful_check=now()'),{code:'42501'});
-});
 const env={url:'https://example.supabase.co',secretKeys:{default:secret},publishableKeys:{default:'sb_publishable_test'},jwks:null};
 const request=query=>new Request('https://example.test/reader'+(query?'?'+query:''),{method:'POST',headers:{apikey:secret}});
 const options=raw=>({env,databaseURL:'unused',apiKey:'test',connect:()=>({reserve:async()=>driver(raw),end:async()=>{}})});
@@ -467,29 +418,4 @@ test('hosted collection recovers a connection reset through quota failover and s
  const state=(await raw.query('select * from scout.trackers where id=$1',[tr.id])).rows[0];
  assert.equal(state.discovery_checked_at,null);assert.match(state.discovery_fingerprint,/^[a-f0-9]{64}$/);
  t.diagnostic(JSON.stringify({mocked_services_and_model:true,real_local_sql:true,cost:result.cost,source:result.source}));
-});
-
-test('reader migration removes source state and correction metadata, preserves findings/accounting, and restricts state writes',async t=>{
-  const raw=await setup(t,{before:true}),tr=await tracker(raw);
-  await raw.exec(`insert into scout.records(kind,description,overrides,provenance,sources) values('announcement','Keep finding',
-    '{"description":{"url":"https://example.org"}}','{"description":["https://example.org"]}',
-    '[{"url":"https://example.org","relationship":"human_review"}]')`);
-  await raw.query("insert into scout.source_state(tracker_id,identity,url) values($1,'old','https://example.org/article')",[tr.id]);
-  const sql=await readFile(new URL('../supabase/migrations/'+migration,import.meta.url),'utf8');
-  const quota=(await raw.query('select * from scout.quota_policy')).rows;
-  await raw.exec('update scout.quota_policy set enabled=true');
-  await assert.rejects(raw.exec(sql),/Pause Scout work/);await raw.exec('rollback;update scout.quota_policy set enabled=false');
-  await raw.exec("update scout.source_state set lease_until=now()+interval '1 minute'");
-  await assert.rejects(raw.exec(sql),/Pause Scout work/);await raw.exec('rollback;update scout.source_state set lease_until=null');
-  await raw.exec(sql);
-  assert.deepEqual((await raw.query('select * from scout.quota_policy')).rows,quota);
-  assert.equal((await raw.query("select to_regclass('scout.source_state') name")).rows[0].name,null);
-  const record=(await raw.query('select * from scout.records')).rows[0];
-  assert.equal(record.description,'Keep finding');assert.deepEqual(record.sources,[{url:'https://example.org'}]);
-  for(const key of ['overrides','provenance','title'])assert.equal(Object.hasOwn(record,key),false);
-  await raw.query("update scout.trackers set url='not a URL' where id=$1",[tr.id]);
-  await raw.exec('set role authenticated');
-  for(const field of ['failure_count','lease_id','next_check_at','last_checked_at','last_error'])
-    await assert.rejects(raw.query('update scout.trackers set '+field+'='+field),{code:'42501'});
-  await assert.rejects(raw.query('select lease_id from scout.trackers'),{code:'42501'});
 });

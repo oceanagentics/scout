@@ -41,9 +41,8 @@ test('jobs discovers Supabase functions and cron jobs for verified Scout users w
        (1,2,'failed','2026-11-20T11:00Z','2026-11-20T11:00:01Z','connection failed');`);
     const access=await readFile(new URL('../supabase/migrations/20261001170000_scout_lean_schema.sql',import.meta.url),'utf8');
     await db.exec(access.match(/create or replace function scout\.access_role\(\)[\s\S]+?\$\$;/)[0]);
-    await db.exec(await readFile(new URL('../supabase/migrations/20261120020000_scout_cron.sql',import.meta.url),'utf8'));
-    await db.exec(await readFile(new URL('../supabase/migrations/20261120030000_scout_jobs.sql',import.meta.url),'utf8'));
-    assert.equal((await db.query("select to_regprocedure('scout.cron()') as old_rpc")).rows[0].old_rpc,null);
+    const jobs=await readFile(new URL('../supabase/migrations/20261120030000_scout_jobs.sql',import.meta.url),'utf8');
+    await db.exec(jobs.match(/create function scout\.jobs\(\)[\s\S]+?grant execute on function scout\.jobs\(\) to authenticated;/)[0]);
     const before=(await db.query('select * from cron.job order by jobid')).rows;
     for(const role of ['anon','service_role']){
       await db.exec(`set role ${role}`);

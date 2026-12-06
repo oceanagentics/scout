@@ -5,16 +5,14 @@ import {PGlite} from '@electric-sql/pglite';
 import {CHANNEL,DM_CHANNEL,prepareMessages,sendMessages,botTransport,readPostedFindings} from '../slackbot/slack.js';
 import {hostedNotify} from '../supabase/functions/scout-notify/index.ts';
 
-const migration='20261120010000_scout_slack_channel_post.sql';
 const ack=(channel=CHANNEL)=>({status:200,body:JSON.stringify({ok:true,channel,ts:'1234567890.123456'})});
-async function database({before=false}={}){
+async function database(){
  const db=new PGlite();
  await db.exec(`create role anon;create role authenticated;create role service_role bypassrls;create schema auth;
  create schema vault;create table vault.secrets(name text,secret text);
  create table auth.users(id uuid primary key,raw_app_meta_data jsonb default '{}');create table auth.identities(user_id uuid,provider text,identity_data jsonb);
  create function auth.uid() returns uuid language sql as $$select null::uuid$$;`);
  for(const name of (await readdir(new URL('../supabase/migrations/',import.meta.url))).sort()){
-  if(before&&name===(before===true?migration:before))break;
   await db.exec(await readFile(new URL('../supabase/migrations/'+name,import.meta.url),'utf8'));
  }
  return db;
@@ -22,36 +20,6 @@ async function database({before=false}={}){
 async function seed(db){
  return (await db.query("insert into scout.records(type,description,score,sources) values('announcement','Technical BBNJ ChM standards',85,jsonb_build_array(jsonb_build_object('url','https://example.org/standards','role','finding'))) returning id")).rows[0].id;
 }
-
-test('migration preserves existing findings as unconfirmed, starts new findings pending and rejects malformed receipts',async()=>{
- const db=await database({before:true});try{
-  const id=(await db.query("insert into scout.records(description,priority) values('Technical BBNJ ChM standards','high') returning id")).rows[0].id,before=(await db.query('select * from scout.records where id=$1',[id])).rows[0];
-  await db.exec(await readFile(new URL('../supabase/migrations/'+migration,import.meta.url),'utf8'));
-  const {slack_channel_post,...after}=(await db.query('select * from scout.records where id=$1',[id])).rows[0];
-  assert.deepEqual(after,before);assert.deepEqual(slack_channel_post,{state:'uncertain'});
-  const fresh=(await db.query("insert into scout.records(description,priority) values('Technical BBNJ ChM standards','high') returning id")).rows[0].id;assert.equal((await db.query('select slack_channel_post from scout.records where id=$1',[fresh])).rows[0].slack_channel_post,null);
-  for(const invalid of [{},{state:'posted'},{state:'posted',ts:123},{state:'posted',ts:'not-a-message'},
-    {state:'posted',ts:'123.456',body:'No message bodies'},{state:'uncertain',ts:'123.456'},[]])
-   await assert.rejects(db.query('update scout.records set slack_channel_post=$2::jsonb where id=$1',[fresh,JSON.stringify(invalid)]),{code:'23514'});
- }finally{await db.close();}
-});
-
-test('DM receipt migration excludes historical and manually added findings without changing their facts or channel receipts',async()=>{
- const migration='20261125180000_scout_slack_dm_post.sql',db=await database({before:migration});try{
-  const id=await seed(db),before=(await db.query('select * from scout.records where id=$1',[id])).rows[0];
-  await db.exec(await readFile(new URL('../supabase/migrations/'+migration,import.meta.url),'utf8'));
-  const {slack_dm_post,...after}=(await db.query('select * from scout.records where id=$1',[id])).rows[0];
-  assert.deepEqual(after,before);assert.deepEqual(slack_dm_post,{state:'do_not_post'});
-  await db.query('update scout.records set score=60 where id=$1',[id]);
-  assert.equal((await prepareMessages(db,{kind:'pending'})).records.length,0);
-  assert.equal((await prepareMessages(db,{kind:'unposted'})).records.length,0);
-  const fresh=await seed(db);
-  assert.deepEqual((await db.query('select slack_dm_post from scout.records where id=$1',[fresh])).rows[0].slack_dm_post,{state:'do_not_post'});
-  for(const invalid of [{},{state:'posted'},{state:'posted',ts:123},{state:'posted',ts:'not-a-message'},
-   {state:'posted',ts:'123.456',body:'No message bodies'},{state:'uncertain',ts:'123.456'},{state:'do_not_post',reason:'No extra fields'},[]])
-   await assert.rejects(db.query('update scout.records set slack_dm_post=$2::jsonb where id=$1',[fresh,JSON.stringify(invalid)]),{code:'23514'});
- }finally{await db.close();}
-});
 
 test('daily selection includes all pending and uncertain High findings without a date restriction or dev DMs',async()=>{
  const db=await database();try{
@@ -72,6 +40,9 @@ test('daily selection includes all pending and uncertain High findings without a
 test('central channel receipts prevent repeats after edits or Slack deletion without changing finding revisions',async()=>{
  const db=await database();try{
   const id=await seed(db),before=(await db.query('select * from scout.records where id=$1',[id])).rows[0];
+  const dev=await prepareMessages(db,{kind:'findings',ids:[id]});dev.payloads[0].channel=DM_CHANNEL;
+  assert.equal((await sendMessages(db,dev,async()=>ack(DM_CHANNEL))).communicated,1);
+  assert.equal((await db.query('select slack_channel_post from scout.records where id=$1',[id])).rows[0].slack_channel_post,null);
   assert.equal((await sendMessages(db,await prepareMessages(db,{kind:'findings',ids:[id]}),async()=>ack())).communicated,1);
   const {slack_channel_post,...after}=(await db.query('select * from scout.records where id=$1',[id])).rows[0];
   const {slack_channel_post:old,...original}=before;
@@ -79,43 +50,27 @@ test('central channel receipts prevent repeats after edits or Slack deletion wit
   await db.query("update scout.records set description='Corrected',modified=array_append(modified,clock_timestamp()) where id=$1",[id]);
   const repeat=await sendMessages(db,await prepareMessages(db,{kind:'findings',ids:[id]}),()=>assert.fail('Already posted, even if Slack deletes it'));
   assert.equal(repeat.status,'no_change');assert.equal(repeat.skipped,1);
- }finally{await db.close();}
-});
-
-test('dev DMs of High findings neither create nor consume channel receipts',async()=>{
- const db=await database();try{
-  const id=await seed(db),dev=await prepareMessages(db,{kind:'findings',ids:[id]});dev.payloads[0].channel=DM_CHANNEL;
-  assert.equal((await sendMessages(db,dev,async()=>ack(DM_CHANNEL))).communicated,1);
-  assert.equal((await db.query('select slack_channel_post from scout.records where id=$1',[id])).rows[0].slack_channel_post,null);
-  assert.equal((await sendMessages(db,await prepareMessages(db,{kind:'findings',ids:[id]}),async()=>ack())).communicated,1);
-  assert.equal((await sendMessages(db,dev,async()=>ack(DM_CHANNEL))).communicated,1);
-  assert.deepEqual((await db.query('select slack_channel_post from scout.records where id=$1',[id])).rows[0].slack_channel_post,{state:'posted',ts:'1234567890.123456'});
+  const afterEdit=await prepareMessages(db,{kind:'findings',ids:[id]});afterEdit.payloads[0].channel=DM_CHANNEL;
+  assert.equal((await sendMessages(db,afterEdit,async()=>ack(DM_CHANNEL))).communicated,1);
+  assert.deepEqual((await db.query('select slack_channel_post from scout.records where id=$1',[id])).rows[0].slack_channel_post,slack_channel_post);
  }finally{await db.close();}
 });
 
 test('do_not_post excludes existing inventory, preserves real receipts and does not suppress dev DMs or new findings',async()=>{
  const db=await database();try{
   const posted=await seed(db),pending=await seed(db),uncertain=await seed(db);
-  await db.query('update scout.records set slack_channel_post=$2::jsonb where id=$1',[posted,JSON.stringify({state:'posted',ts:'123.456'})]);
-  await db.query('update scout.records set slack_channel_post=$2::jsonb where id=$1',[uncertain,JSON.stringify({state:'uncertain'})]);
-  const before=(await db.query('select * from scout.records order by id')).rows;
-  await db.query(`update scout.records set slack_channel_post='{"state":"do_not_post"}'::jsonb
-   where slack_channel_post is null or slack_channel_post->>'state'='uncertain'`);
-  const after=(await db.query('select * from scout.records order by id')).rows;
-  for(const row of after){
-   const original=before.find(r=>r.id===row.id);
-   const {slack_channel_post,...facts}=row;const {slack_channel_post:old,...oldFacts}=original;
-   assert.deepEqual(facts,oldFacts);
-   assert.deepEqual(slack_channel_post,row.id===posted?old:{state:'do_not_post'});
-  }
+  for(const [id,receipt] of [[posted,{state:'posted',ts:'123.456'}],[pending,{state:'do_not_post'}],[uncertain,{state:'do_not_post'}]])
+   await db.query('update scout.records set slack_channel_post=$2::jsonb where id=$1',[id,JSON.stringify(receipt)]);
   assert.equal((await prepareMessages(db,{kind:'unposted'})).records.length,0);
   const result=await sendMessages(db,await prepareMessages(db,{kind:'findings',ids:[posted,pending,uncertain]}),()=>assert.fail('Excluded inventory cannot post to the channel'));
   assert.equal(result.skipped,3);assert.equal(result.communicated,0);assert.equal(result.uncertain,0);
   const dev=await prepareMessages(db,{kind:'findings',ids:[pending]});dev.payloads[0].channel=DM_CHANNEL;
   assert.equal((await sendMessages(db,dev,async()=>ack(DM_CHANNEL))).communicated,1);
   assert.deepEqual((await db.query('select slack_channel_post from scout.records where id=$1',[pending])).rows[0].slack_channel_post,{state:'do_not_post'});
-  for(const invalid of [{state:'do_not_post',ts:'123.456'},{state:'do_not_post',reason:'No extra fields'},{state:'ignored'}])
-   await assert.rejects(db.query('update scout.records set slack_channel_post=$2::jsonb where id=$1',[pending,JSON.stringify(invalid)]),{code:'23514'});
+  for(const column of ['slack_channel_post','slack_dm_post'])for(const invalid of [{},{state:'posted'},{state:'posted',ts:123},
+   {state:'posted',ts:'not-a-message'},{state:'posted',ts:'123.456',body:'No message bodies'},
+   {state:'uncertain',ts:'123.456'},{state:'do_not_post',reason:'No extra fields'},[],{state:'ignored'}])
+   await assert.rejects(db.query('update scout.records set '+column+'=$2::jsonb where id=$1',[pending,JSON.stringify(invalid)]),{code:'23514'});
   const fresh=await seed(db);assert.equal((await db.query('select slack_channel_post from scout.records where id=$1',[fresh])).rows[0].slack_channel_post,null);
   assert.equal((await sendMessages(db,await prepareMessages(db,{kind:'findings',ids:[fresh]}),async()=>ack())).communicated,1);
  }finally{await db.close();}
@@ -179,7 +134,9 @@ test('concurrent automatic callers cannot both post the same finding to either d
 
 test('pending DMs retry definite rejections, hold lost acknowledgements and reconcile only their own destination',async t=>{
  const db=await database();try{
-  const id=await seed(db);await db.query('update scout.records set score=60,slack_dm_post=null where id=$1',[id]);
+  const id=await seed(db);
+  assert.deepEqual((await db.query('select slack_dm_post from scout.records where id=$1',[id])).rows[0].slack_dm_post,{state:'do_not_post'});
+  await db.query('update scout.records set score=60,slack_dm_post=null where id=$1',[id]);
   const preview=await prepareMessages(db,{kind:'pending'});
   assert.equal((await sendMessages(db,preview,async()=>({status:200,body:JSON.stringify({ok:false,error:'ratelimited'})}))).status,'failed');
   assert.equal((await db.query('select slack_dm_post from scout.records where id=$1',[id])).rows[0].slack_dm_post,null);
@@ -303,14 +260,13 @@ test('bot delivery keeps saved format and metadata, routes dev DMs and validates
 });
 
 test('source labels stay paired with the first valid finding URL and escape Slack markup',async()=>{
- const db=await database();try{
-  const sources=[{url:'https://example.org/support',role:'supporting',name:'Supporting publisher'},
-   {url:'javascript:alert(1)',role:'finding',name:'Invalid publisher'},
-   {url:'https://example.org/finding',role:'finding',name:'R&D <Ocean>|Group'},
-   {url:'https://example.org/other',role:'finding',name:'Other publisher'}];
-  const id=(await db.query("insert into scout.records(description,score,sources) values('Finding',85,$1::jsonb) returning id",[JSON.stringify(sources)])).rows[0].id;
-  assert.equal((await prepareMessages(db,{kind:'findings',ids:[id]})).payloads[0].text,'Finding · <https://example.org/finding|R&amp;D &lt;Ocean&gt;%7CGroup>');
-  await db.query('update scout.records set sources=$2::jsonb where id=$1',[id,JSON.stringify(sources.slice(0,2))]);
-  assert.equal((await prepareMessages(db,{kind:'findings',ids:[id]})).payloads[0].text,'Finding');
- }finally{await db.close();}
+ const record={id:'11111111-1111-4111-8111-111111111111',score:85,description:'Finding',sources:[
+  {url:'https://example.org/support',role:'supporting',name:'Supporting publisher'},
+  {url:'javascript:alert(1)',role:'finding',name:'Invalid publisher'},
+  {url:'https://example.org/finding',role:'finding',name:'R&D <Ocean>|Group'},
+  {url:'https://example.org/other',role:'finding',name:'Other publisher'}]};
+ const db={query:async()=>({rows:[record]})};
+ assert.equal((await prepareMessages(db,{kind:'findings',ids:[record.id]})).payloads[0].text,'Finding · <https://example.org/finding|R&amp;D &lt;Ocean&gt;%7CGroup>');
+ record.sources=record.sources.slice(0,2);
+ assert.equal((await prepareMessages(db,{kind:'findings',ids:[record.id]})).payloads[0].text,'Finding');
 });

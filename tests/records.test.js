@@ -47,8 +47,8 @@ test('Scout calendar days and operational timestamps use New York across DST',()
  assert.equal(eventTiming({type:'event',date:'2026-11-08'},new Date('2026-11-09T04:30:00Z')),'Date known · time unknown');
 });
 
-test('numeric migration preserves finding facts and supports filtering and stable descending pagination through zero and null',async()=>{
- const db=new PGlite(),migration='20261120220000_scout_numeric_ranking.sql';
+test('current findings filter and paginate scores through zero and null',async()=>{
+ const db=new PGlite();
  try{
   await db.exec(`create role anon;create role authenticated;create role service_role bypassrls;create schema auth;
    create schema vault;create table vault.secrets(name text,secret text);
@@ -56,17 +56,11 @@ test('numeric migration preserves finding facts and supports filtering and stabl
    create table auth.identities(user_id uuid,provider text,identity_data jsonb);
    create function auth.uid() returns uuid language sql as $$select null::uuid$$;`);
   for(const name of (await readdir(new URL('../supabase/migrations/',import.meta.url))).sort()){
-   if(name===migration)break;
    await db.exec(await readFile(new URL('../supabase/migrations/'+name,import.meta.url),'utf8'));
   }
-  for(const priority of ['high','normal','low',null])await db.query(
-   "insert into scout.records(description,priority,date,slack_channel_post) values('Preserved finding',$1,'2026-11-19','{\"state\":\"do_not_post\"}')",[priority]);
-  const before=(await db.query('select * from scout.records order by id')).rows;
-  await db.exec(await readFile(new URL('../supabase/migrations/'+migration,import.meta.url),'utf8'));
-  assert.deepEqual((await db.query('select * from scout.records order by id')).rows,
-   before.map(({priority,...record})=>({...record,score:{high:85,normal:60,low:25}[priority]??null})));
+  for(const score of [85,60,25,null,0,85,100])await db.query(
+   "insert into scout.records(description,score,date) values('Finding',$1,'2026-11-19')",[score]);
   for(const score of [-1,101])await assert.rejects(db.query("insert into scout.records(description,score) values('Invalid score',$1)",[score]),{code:'23514'});
-  for(const score of [0,85,100])await db.query("insert into scout.records(description,score,date) values('Additional finding',$1,'2026-11-19')",[score]);
   await db.exec('set role service_role');
   assert.equal((await db.query('select * from scout.findings(p_min_score=>0)')).rows.length,6);
   assert.deepEqual((await db.query('select score from scout.findings(p_unassessed=>true)')).rows,[{score:null}]);

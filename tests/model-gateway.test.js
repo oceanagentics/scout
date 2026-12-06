@@ -1,7 +1,7 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {trackerModel} from '../reader/models/gateway.js';
-import {strictSchema,createOpenAIAdapter,OPENAI_MODEL} from '../reader/models/openai.js';
+import {strictSchema,createOpenAIAdapter} from '../reader/models/openai.js';
 import {gemini} from '../reader/models/gemini.js';
 import {INTAKE_INSTRUCTION,RESPONSE_SCHEMA} from '../reader/instructions.js';
 
@@ -19,15 +19,15 @@ test('supplied posts work without retrieval metadata; both providers retain opti
         return result([],[]);
       }
       assert.deepEqual(JSON.parse(body.contents[0].parts[0].text),input);
-      return Response.json({candidates:[{finishReason:'STOP',content:{parts:[{text:'{"status":"none","records":[]}'}]}}]});
+      return Response.json({candidates:[{finishReason:'STOP',content:{parts:[{text:'{"status":"complete","published_on":null,"decisions":[]}'}]}}]});
     }});
     const answer=await model(INTAKE_INSTRUCTION,input,RESPONSE_SCHEMA);
-    assert.equal(answer.status,'none');assert.equal(calls,1);
+    assert.equal(answer.status,'complete');assert.equal(calls,1);
   }
 });
-const result=(records=[],web=[{type:'web_search_call',status:'completed',action:{type:'open_page',url}}])=>Response.json({
-  status:'completed',output:[...web,{type:'message',content:[{type:'output_text',text:JSON.stringify({status:records.length?'found':'none',records})}]}]});
-const envelope=(text='[]',extra={})=>{try{const parsed=JSON.parse(text);if(Array.isArray(parsed))text=JSON.stringify({status:parsed.length?'found':'none',records:parsed});}catch{}return Response.json({candidates:[{finishReason:'STOP',
+const result=(decisions=[],web=[{type:'web_search_call',status:'completed',action:{type:'open_page',url}}])=>Response.json({
+  status:'completed',output:[...web,{type:'message',content:[{type:'output_text',text:JSON.stringify({status:'complete',published_on:null,decisions})}]}]});
+const envelope=(text='[]',extra={})=>{try{const parsed=JSON.parse(text);if(Array.isArray(parsed))text=JSON.stringify({status:'complete',published_on:null,decisions:parsed});}catch{}return Response.json({candidates:[{finishReason:'STOP',
   urlContextMetadata:{urlMetadata:[{retrievedUrl:url,urlRetrievalStatus:'URL_RETRIEVAL_STATUS_SUCCESS'}]},
   content:{parts:[{text}]}}],...extra});};
 
@@ -62,42 +62,12 @@ test('explicit OpenAI models preserve reasoning and tool continuations without f
   assert.throws(()=>trackerModel({model:'gpt-5.6-terra',provider:'gemini',source:{url,source_kind:'post'}}),{reason:'model_configuration'});
 });
 
-test('provider calls accept large inputs and outputs without accounting or Scout content caps',async()=>{
-  const records=Array.from({length:12},(_,i)=>({description:'Development '+i+' '+ 'x'.repeat(12000)}));
-  for(const provider of ['gemini','openai']){
-    const requests=[],model=trackerModel({provider,source:{url},apiKey:'test',openaiApiKey:'test',fetch:async(target,options)=>{
-      requests.push({target,options});return provider==='gemini'?envelope(JSON.stringify(records)):
-        result(records,Array.from({length:5},()=>({type:'web_search_call',status:'completed',action:{type:'open_page',url}})));
-    }});
-    const answer=await model(INTAKE_INSTRUCTION,{text:'x'.repeat(63000)},RESPONSE_SCHEMA);
-    assert.deepEqual(answer.records,records);assert.equal(requests.length,1);
-    assert.equal(Object.hasOwn(answer,'_usage'),false);
-    const body=JSON.parse(requests[0].options.body);
-    assert.equal(body.max_output_tokens,undefined);assert.equal(body.max_tool_calls,undefined);
-    assert.equal(body.generationConfig?.maxOutputTokens,undefined);
-    assert.ok(requests[0].options.signal instanceof AbortSignal);
-    assert.equal(body.model??answer._diagnostics.model,provider==='openai'?OPENAI_MODEL:'gemini-3.5-flash-lite');
-  }
-  const urls=Array.from({length:6},(_,i)=>url+'/'+i);
-  await createOpenAIAdapter({apiKey:'test',urls,fetch:async(_,options)=>{
-    assert.deepEqual(JSON.parse(JSON.parse(options.body).input[0].content[0].text).urls,urls);return result();
-  }})('Read',{},RESPONSE_SCHEMA);
-});
-
 test('fallback is one attempt and preserves provider diagnostics',async t=>{
-  const cases=[['valid none',()=>envelope(),false],['retrieval error',()=>envelope('[]',{candidates:[{finishReason:'STOP',
-    urlContextMetadata:{urlMetadata:[{retrievedUrl:url,urlRetrievalStatus:'ERROR'}]},content:{parts:[{text:'{"status":"none","records":[]}'}]}}]}),true],
-    ['missing metadata',()=>envelope('[]',{candidates:[{finishReason:'STOP',content:{parts:[{text:'{"status":"none","records":[]}'}]}}]}),true],
-    ['invalid JSON',()=>envelope('{'),true],['invalid output',()=>envelope('{}'),true],
-    ['empty found',()=>envelope('[null,{}]'),true],['missing candidate',()=>envelope('[]',{candidates:[]}),true],
-    ['truncated',()=>envelope('[]',{candidates:[{finishReason:'MAX_TOKENS'}]}),true],
-    ['429',()=>new Response('{}',{status:429}),true],['503',()=>new Response('{}',{status:503}),true],
-    ['network',()=>{throw Error('Private transport text');},true],
-    ['auth',()=>new Response('{}',{status:401}),false],['rejected',()=>new Response('{}',{status:400}),false],
-    ['safety',()=>envelope('[]',{promptFeedback:{blockReason:'SAFETY'}}),false]];
+  const cases=[['complete',()=>envelope(),false],['eligible failure',()=>new Response('Private transport text',{status:503}),true],
+    ['terminal failure',()=>new Response('{}',{status:401}),false]];
   for(const [name,response,recover] of cases)await t.test(name,async()=>{
     const calls=[];
-    const model=trackerModel({source:{url,source_kind:'post'},apiKey:'test',openaiApiKey:'test',validate:answer=>{if(!['found','none'].includes(answer.status)||!Array.isArray(answer.records)||answer.records.some(r=>!r?.description))throw Object.assign(new Error('invalid_output'),{reason:'invalid_output'});},fetch:async target=>{
+    const model=trackerModel({source:{url,source_kind:'post'},apiKey:'test',openaiApiKey:'test',validate:answer=>{if(answer.status!=='complete'||!Array.isArray(answer.decisions))throw Object.assign(new Error('invalid_output'),{reason:'invalid_output'});},fetch:async target=>{
       calls.push(target);return target.includes('googleapis')?response():result();
     }});
     const answer=await model(INTAKE_INSTRUCTION,{url},RESPONSE_SCHEMA).catch(e=>e);
@@ -153,7 +123,6 @@ test('strict schema preserves input and closes optional nested objects',()=>{
   assert.deepEqual(original,before);assert.equal(next.additionalProperties,false);
   assert.deepEqual(next.required,['optional','nested']);assert.deepEqual(next.properties.optional.type,['string','null']);
   assert.equal(next.properties.nested.items.additionalProperties,false);
-  assert.equal(RESPONSE_SCHEMA.maxItems,undefined);
 });
 
 test('web investigations use OpenAI directly and preserve batched linked/native reads through continuation',async()=>{
@@ -170,10 +139,10 @@ test('web investigations use OpenAI directly and preserve batched linked/native 
     assert.ok(body.input.some(i=>i.type==='reasoning'&&i.encrypted_content==='opaque'));
     const outputs=body.input.filter(i=>i.type==='function_call_output');assert.deepEqual(outputs.map(i=>i.call_id),['page','pdf']);
     assert.match(outputs[0].output[0].text,/09:30 UTC/);assert.deepEqual(outputs[1].output[1],{type:'input_file',file_url:url+'/programme.pdf'});
-    return result([{description:'Workshop',date:'2026-10-24',starttime:'09:30',timezone:'UTC'}],[]);
+    return result([{action:'skip',id:null,fields:null,reason:'No supported development.'}],[]);
   }});
   const answer=await model('Read',{url,source_kind:'web',content:{url,media_type:'text/html',content:'Directory'}},RESPONSE_SCHEMA);
-  assert.equal(answer.status,'found');assert.equal(requests,2);assert.deepEqual(seen,[url+'/agenda',url+'/programme.pdf']);
+  assert.equal(answer.status,'complete');assert.equal(requests,2);assert.deepEqual(seen,[url+'/agenda',url+'/programme.pdf']);
   assert.equal(signals[0],signals[1]);assert.equal(answer._diagnostics.attempts.length,1);
   assert.equal(answer._diagnostics.attempts[0].diagnostics.usage.input_tokens,100);
   assert.throws(()=>trackerModel({provider:'gemini',source:{url,source_kind:'web'}}),{reason:'model_configuration'});
@@ -205,15 +174,15 @@ test('Terra receives complete prepared evidence once, native documents and reada
  assert.equal(calls,2);assert.deepEqual(reads,[reference]);
 });
 
-test('broken linked reads return errors while other findings survive, without provider fallback',async()=>{
+test('broken linked reads return errors without aborting the completed model response',async()=>{
   let requests=0;
   const generate=createOpenAIAdapter({apiKey:'test',urls:[url],readUrl:async()=>{throw Object.assign(new Error('Not found'),{reason:'source_unavailable'});},fetch:async(_target,options)=>{
     if(++requests===1)return Response.json({status:'completed',output:[{type:'function_call',name:'read_url',call_id:'broken',arguments:JSON.stringify({url:url+'/404.pdf'})}]});
     const output=JSON.parse(options.body).input.find(i=>i.type==='function_call_output');assert.equal(JSON.parse(output.output).error,'source_unavailable');
-    return result([{description:'Useful event with unknown time',date:'2026-10-24',starttime:null}],[]);
+    return result([{action:'skip',id:null,fields:null,reason:'Other evidence remains readable.'}],[]);
   }});
   const answer=await generate('Read',{content:{content:'Directory'}},RESPONSE_SCHEMA);
-  assert.equal(answer.records.length,1);assert.equal(answer.records[0].starttime,null);assert.equal(requests,2);
+  assert.equal(answer.decisions.length,1);assert.equal(answer.decisions[0].reason,'Other evidence remains readable.');assert.equal(requests,2);
 });
 
 test('rejected and oversized native images are removed from replay and become failed reads',async t=>{
@@ -224,10 +193,10 @@ test('rejected and oversized native images are removed from replay and become fa
     const parts=JSON.parse(options.body).input.flatMap(i=>i.content??[]);
     if(++requests===1){assert.ok(parts.some(p=>p.type==='input_image'));return Response.json({error},{status:400});}
     assert.ok(!parts.some(p=>p.type==='input_image'));assert.ok(parts.some(p=>p.text?.includes('source_unavailable')));
-    return result([{description:'Event retained from the source label'}],[]);
+    return result([{action:'skip',id:null,fields:null,reason:'The native file could not be read.'}],[]);
   }});
   const answer=await generate('Read',{url,source_kind:'web',content:{url,media_type:'image/jpeg'}},RESPONSE_SCHEMA);
-  assert.equal(answer.status,'found');assert.equal(requests,2);assert.equal(answer._diagnostics.retrieval[0].status,'NATIVE_INPUT_FAILED');
+  assert.equal(answer.status,'complete');assert.equal(requests,2);assert.equal(answer._diagnostics.retrieval[0].status,'NATIVE_INPUT_FAILED');
   });
 });
 

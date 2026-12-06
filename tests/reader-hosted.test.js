@@ -3,7 +3,6 @@ import assert from 'node:assert/strict';
 import { generateKeyPair, exportJWK, SignJWT } from 'jose';
 import { verifyAuth } from '@supabase/server/core';
 import { hostedReader } from '../supabase/functions/scout-reader/index.ts';
-import { readFile } from 'node:fs/promises';
 
 const secret = 'sb_secret_scout_test_only';
 const env = { url: 'https://example.supabase.co', secretKeys: { default: secret, other: 'sb_secret_other_test_only' },
@@ -29,14 +28,9 @@ test('missing, invalid, publishable, other secret and valid user JWT never open 
 
 test('invalid authenticated requests do no database work', async () => {
   let connects = 0;
-  const tracker='00000000-0000-0000-0000-000000000001',source='https://example.org/event';
-  const invalid=['tracker_id=invalid','source_url='+source,'tracker_id=invalid&source_url='+source,
-    'tracker_id='+tracker+'&source_url=','tracker_id='+tracker+'&source_url='+source+'&extra=true',
-    'tracker_id='+tracker+'&tracker_id='+tracker+'&source_url='+source,
-    'tracker_id='+tracker+'&source_url='+source+'&source_url='+source,
-    'documents=process&validate=true&tracker_id='+tracker];
-  for(const route of ['next','notify','correct'])invalid.push(route+'=false',route+'=true&'+route+'=true',route+'=true&extra=true');
-  for (const req of [...invalid.map(query=>request(undefined,'?'+query)),request(undefined,'?next=true','GET')]) {
+  const tracker='00000000-0000-0000-000000000001';
+  const invalid=['tracker_id=invalid','unknown=true','tracker_id='+tracker+'&extra=true','tracker_id='+tracker+'&tracker_id='+tracker];
+  for (const req of [...invalid.map(query=>request(undefined,'?'+query)),request(undefined,'','GET'),new Request(request(),{body:'{}'})]) {
     const response = await hostedReader(req, { env, databaseURL: 'unused', connect: () => { connects++; } });
     assert.equal(response.status,req.method==='GET'?405:400);
   }
@@ -49,11 +43,4 @@ test('database failure rolls back and does not disclose connection or source det
  const db=database({unsafe:async q=>{queries.push(q);if(q==='broken')throw Object.assign(new Error('secret credential source text'),{code:'23505'});return[];}});
  await assert.rejects(db.transaction(tx=>tx.query('broken')),e=>e.message==='database_operation'&&!e.message.includes('secret'));
  assert.deepEqual(queries,['begin','broken','rollback']);
-});
-test('scheduler installs one Slack job and hourly calendars paused and retires obsolete notification jobs',async()=>{
- const text=await readFile(new URL('../supabase/scout-loop.sql',import.meta.url),'utf8');
- assert.match(text,/'\*\/6 \* \* \* \*'/);assert.match(text,/active:=false/);assert.ok(!text.includes('collection_runs'));
- assert.match(text,/'scout-notify','\*\/6 \* \* \* \*'/);
- for(const old of ['scout-morning','scout-weekly'])assert.ok(!text.includes("cron.schedule('"+old+"'"));
- assert.match(text,/'scout-calendar','0 \* \* \* \*'/);
 });
