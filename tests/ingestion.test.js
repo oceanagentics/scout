@@ -191,6 +191,28 @@ test('Terra failures preserve web and native progress without saving provisional
  }
 });
 
+test('discovery timestamps start with new receipts without inventing historical times or adding collection SQL',async t=>{
+ const {raw,db,tracker}=await setup(t);
+ await raw.exec('alter table scout.source_items drop column discovered_at');
+ const run=url=>intake(db,{trackerId:tracker.id,sourceFetch:async source=>source===feedURL?rss([[url,url,'Publication']]):new Response('Publication',{headers:{'content-type':'text/plain'}}),modelFor:()=>async()=>answer([])});
+ const before={...db.metrics};
+ assert.equal((await run(publication+'-old')).processed,1);
+ const baseline={statements:db.metrics.statements-before.statements,mutations:db.metrics.mutations-before.mutations};
+ const legacy=(await raw.query('select * from scout.source_items')).rows[0];
+ await raw.exec(await readFile(new URL('../supabase/migrations/20261206000000_scout_item_discovery.sql',import.meta.url),'utf8'));
+ assert.deepEqual((await raw.query('select * from scout.source_items')).rows,[{...legacy,discovered_at:null}]);
+ const start=(await raw.query('select clock_timestamp() as at')).rows[0].at,cost={...db.metrics};
+ assert.equal((await run(publication+'-new')).processed,1);
+ const added=(await raw.query('select * from scout.source_items where url=$1',[publication+'-new'])).rows[0];
+ const end=(await raw.query('select clock_timestamp() as at')).rows[0].at;
+ assert.ok(added.discovered_at>=start&&added.discovered_at<=end);
+ assert.deepEqual({statements:db.metrics.statements-cost.statements,mutations:db.metrics.mutations-cost.mutations},baseline);
+ assert.equal((await run(publication+'-new')).processed,0);
+ assert.deepEqual((await raw.query('select * from scout.source_items where url=$1',[added.url])).rows,[added]);
+ assert.equal((await raw.query('select discovered_at from scout.source_items where url=$1',[legacy.url])).rows[0].discovered_at,null);
+ t.diagnostic(JSON.stringify({mocked_sources_and_model:true,real_local_sql:true,collection_sql:baseline,added_timestamp_bytes:8}));
+});
+
 test('changed indexes retain completed receipts across disappearance and retry only new pending work',async t=>{
  for(const kind of ['web','search'])await t.test(kind,async t=>{
   const {raw,db,tracker}=await setup(t),endpoint=kind==='search'?'https://api.tavily.com/search':feedURL;
